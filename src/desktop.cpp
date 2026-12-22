@@ -17,6 +17,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "kernelkeyboard.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
@@ -219,9 +220,13 @@ struct Desktop::Private {
 namespace {
 
 // One viewer's keyboard and pointer: what it holds down, so a viewer that
-// goes mid-press leaves nothing stuck.
+// goes mid-press leaves nothing stuck. Keys go on a keyboard of the kernel's
+// where this user may make one, or else on the desktop's virtual keyboard.
 class VirtualInput : public InputSink {
 public:
+    VirtualInput(wl_display *display, zwlr_virtual_pointer_v1 *pointer, std::unique_ptr<KernelKeyboard> kernel)
+        : m_display(display), m_pointer(pointer), m_kernel(std::move(kernel)), m_keyboard(nullptr), m_state(nullptr) {}
+
     VirtualInput(wl_display *display, zwlr_virtual_pointer_v1 *pointer, zwp_virtual_keyboard_v1 *keyboard,
                  xkb_keymap *keymap)
         : m_display(display), m_pointer(pointer), m_keyboard(keyboard), m_state(keymap ? xkb_state_new(keymap) : nullptr) {
@@ -231,8 +236,10 @@ public:
 
     ~VirtualInput() override {
         releaseAll();
+        m_kernel.reset();
         zwlr_virtual_pointer_v1_destroy(m_pointer);
-        zwp_virtual_keyboard_v1_destroy(m_keyboard);
+        if (m_keyboard)
+            zwp_virtual_keyboard_v1_destroy(m_keyboard);
         wl_display_flush(m_display);
         if (m_state)
             xkb_state_unref(m_state);
@@ -316,6 +323,10 @@ private:
     void key(uint32_t time, uint32_t code, bool down) {
         if (!code || (down ? !m_keys.insert(code).second : m_keys.erase(code) == 0))
             return;
+        if (m_kernel) {
+            m_kernel->key(code, down);
+            return;
+        }
         zwp_virtual_keyboard_v1_key(m_keyboard, time, code,
                                     down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
         if (!m_state)
@@ -336,6 +347,7 @@ private:
 
     wl_display *m_display;
     zwlr_virtual_pointer_v1 *m_pointer;
+    std::unique_ptr<KernelKeyboard> m_kernel;
     zwp_virtual_keyboard_v1 *m_keyboard;
     xkb_state *m_state;
     std::set<uint32_t> m_keys;
@@ -440,6 +452,12 @@ std::unique_ptr<InputSink> Desktop::createInput(const QString &display) {
         output && d->pointersVersion >= 2
             ? zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(d->pointers, d->seat, output->output)
             : zwlr_virtual_pointer_manager_v1_create_virtual_pointer(d->pointers, d->seat);
+    // A keyboard of the kernel's goes through whatever remaps this computer's
+    // keys, as the ones typed here do; the virtual keyboard goes past it.
+    if (auto kernel = KernelKeyboard::make(QStringLiteral("Tailview keyboard"))) {
+        wl_display_flush(d->display);
+        return std::make_unique<VirtualInput>(d->display, pointer, std::move(kernel));
+    }
     zwp_virtual_keyboard_v1 *keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(d->keyboards, d->seat);
 
     // The keyboard types with the desktop's own keymap, handed over in a file.

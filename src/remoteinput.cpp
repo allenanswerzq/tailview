@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "backend.h"
+#include "keyboardwatch.h"
 #include "protocol.h"
 #include "shortcutinhibitor.h"
 
@@ -16,6 +17,10 @@ namespace {
 constexpr float kPixelsPerNotch = 50.0f;
 // Linux key codes come from Qt as XKB ones, eight higher.
 constexpr quint32 kXkbOffset = 8;
+// How often the compositor's word on the keyboard is read while nothing is
+// typed, so a key held here is let go of on the host soon after the window
+// loses the keys.
+constexpr int kKeyboardPollMs = 100;
 
 } // namespace
 
@@ -30,6 +35,8 @@ RemoteInput::RemoteInput(QQuickItem *parent) : QQuickItem(parent) {
         if (m_active && m_heldButtons.isEmpty())
             send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence));
     });
+    m_keyboardPoll.setInterval(kKeyboardPollMs);
+    connect(&m_keyboardPoll, &QTimer::timeout, this, &RemoteInput::pollKeyboard);
 }
 
 RemoteInput::~RemoteInput() = default;
@@ -56,8 +63,11 @@ void RemoteInput::setContentRect(const QRectF &rect) {
 void RemoteInput::setActive(bool active) {
     if (active == m_active)
         return;
-    if (!active)
+    if (!active) {
         releaseAll();
+        m_keyboardPoll.stop();
+        m_keyboardWatch.reset();
+    }
     m_active = active;
     // Each session starts with the shortcuts going to the host.
     const bool capturingChanged = active && !m_capturing;
@@ -65,6 +75,10 @@ void RemoteInput::setActive(bool active) {
         m_capturing = true;
     updateCursor();
     updateInhibitor();
+    if (active) {
+        pollKeyboard();
+        m_keyboardPoll.start();
+    }
     emit activeChanged();
     if (capturingChanged)
         emit this->capturingChanged();
@@ -112,8 +126,10 @@ void RemoteInput::updateInhibitor() {
 }
 
 void RemoteInput::itemChange(ItemChange change, const ItemChangeData &value) {
-    if (change == ItemSceneChange)
+    if (change == ItemSceneChange) {
         m_inhibitor.reset();
+        m_keyboardWatch.reset();
+    }
     if (change == ItemActiveFocusHasChanged)
         updateInhibitor();
     QQuickItem::itemChange(change, value);
@@ -156,11 +172,50 @@ void RemoteInput::releaseAll() {
     const QSet<int> buttons = std::exchange(m_heldButtons, {});
     for (int button : buttons)
         send(protocol::pointerButton(false, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence));
+    releaseKeys();
+}
+
+void RemoteInput::releaseKeys() {
     const QSet<QByteArray> keys = m_heldKeys;
     for (const QByteArray &code : keys) {
         m_heldKeys.remove(code);
         send(protocol::key(false, code, modifiers()));
     }
+}
+
+void RemoteInput::keyboardLeft() {
+    // Chord keys let go of elsewhere would swallow their next press here.
+    m_swallowed.clear();
+    releaseKeys();
+}
+
+void RemoteInput::keyboardEntered(const QSet<quint32> &held) {
+    for (auto it = m_swallowed.begin(); it != m_swallowed.end();) {
+        const quint32 code = quint32(*it);
+        if (code > kXkbOffset && held.contains(code - kXkbOffset))
+            ++it;
+        else
+            it = m_swallowed.erase(it);
+    }
+    const QSet<QByteArray> keys = m_heldKeys;
+    for (const QByteArray &code : keys) {
+        if (held.contains(protocol::evdevCode(code)))
+            continue;
+        m_heldKeys.remove(code);
+        send(protocol::key(false, code, modifiers()));
+    }
+}
+
+void RemoteInput::pollKeyboard() {
+    if (!m_active)
+        return;
+    if (!m_keyboardWatch && window() && QGuiApplication::platformName().startsWith("wayland")) {
+        m_keyboardWatch = std::make_unique<KeyboardWatch>(
+            window(), KeyboardWatch::Handlers{[this] { keyboardLeft(); },
+                                              [this](const QSet<quint32> &held) { keyboardEntered(held); }});
+    }
+    if (m_keyboardWatch)
+        m_keyboardWatch->poll();
 }
 
 bool RemoteInput::event(QEvent *event) {
@@ -203,6 +258,7 @@ void RemoteInput::keyPressEvent(QKeyEvent *event) {
     event->accept();
     if (event->isAutoRepeat())
         return; // The host's desktop repeats a held key itself.
+    pollKeyboard();
     if (chord(event))
         return;
     const quint32 scanCode = event->nativeScanCode();
@@ -240,6 +296,7 @@ void RemoteInput::mousePressEvent(QMouseEvent *event) {
     event->accept();
     if (button < 0 || m_heldButtons.contains(button))
         return;
+    pollKeyboard();
     m_settle.stop();
     m_position = remote(event->position());
     m_heldButtons.insert(button);
@@ -296,6 +353,7 @@ void RemoteInput::wheelEvent(QWheelEvent *event) {
         return;
     }
     event->accept();
+    pollKeyboard();
     // The host takes the DOM's direction: positive scrolls down and right.
     // A touchpad gives pixels; a mouse wheel gives notches, which the host
     // turns back into notches so the apps there scroll a notch's worth.

@@ -17,6 +17,7 @@
 #include <memory>
 
 class Backend;
+class KeyboardWatch;
 class ShortcutInhibitor;
 
 class RemoteInput : public QQuickItem {
@@ -50,6 +51,13 @@ public:
 
     // Lets go of every key and button the host thinks is held.
     Q_INVOKABLE void releaseAll();
+
+    // The compositor took the keys away from this window, to a switcher or a
+    // launcher it opened over it, say, where the keys held here are let go of.
+    void keyboardLeft();
+    // The window has the keys again, with these evdev codes held down; the
+    // host lets go of every other key it thinks is held.
+    void keyboardEntered(const QSet<quint32> &held);
 
 signals:
     void targetChanged();
@@ -87,6 +95,10 @@ private:
     bool chord(QKeyEvent *event);
     void updateCursor();
     void updateInhibitor();
+    void releaseKeys();
+    // Hands on what the compositor said about the keyboard, before an input
+    // goes to the host.
+    void pollKeyboard();
 
     QPointer<Backend> m_backend;
     QRectF m_contentRect;
@@ -104,4 +116,6 @@ private:
     // channel once the pointer rests.
     QTimer m_settle;
     std::unique_ptr<ShortcutInhibitor> m_inhibitor;
+    std::unique_ptr<KeyboardWatch> m_keyboardWatch;
+    QTimer m_keyboardPoll;
 };

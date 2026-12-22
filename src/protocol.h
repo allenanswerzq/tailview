@@ -5,6 +5,7 @@
 // pointer's shape.
 
 #include <QByteArray>
+#include <QList>
 #include <QString>
 #include <Qt>
 
@@ -46,6 +47,8 @@ std::optional<InputEvent> parse(const QByteArray &message);
 // the host has no use for; and back, 0 for a code it doesn't know.
 QByteArray domCode(quint32 evdevCode);
 quint32 evdevCode(const QByteArray &domCode);
+// Every evdev key code the protocol has a name for.
+QList<quint32> evdevCodes();
 // The modifier a key code holds down, or 0.
 uint8_t modifierFor(const QByteArray &code);
 int domButton(Qt::MouseButton button);

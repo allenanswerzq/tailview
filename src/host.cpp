@@ -19,6 +19,7 @@
 #include "desktop.h"
 #include "hostserver.h"
 #include "hyprland.h"
+#include "kernelkeyboard.h"
 #include "screencapture.h"
 #include "videoencoder.h"
 #include "virtualscreens.h"
@@ -228,6 +229,9 @@ int runHost(const QStringList &arguments) {
             .arg(makesScreens ? QStringLiteral(" and screens made for each viewer") : QString())
             .arg(server->port())
             .arg(server->name(), codecs.join(QStringLiteral(" and ")), renderNode));
+    QString noKeyboard;
+    if (!KernelKeyboard::available(&noKeyboard))
+        say(QStringLiteral("Viewers' keys go to the desktop past any key remapper here (%1).").arg(noKeyboard));
     const int status = QCoreApplication::exec();
     server.reset();
     waitFor(kHyprlandLimitMs, [&screens](std::function<void()> finished) { screens.removeAll(finished); });

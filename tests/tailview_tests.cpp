@@ -1189,6 +1189,43 @@ private slots:
         QVERIFY(input.capturing());
     }
 
+    void keysLetGoOfWhileTheWindowLostTheKeysAreLetGoOfOnTheHost() {
+        RemoteInput input;
+        QList<QByteArray> sent;
+        connect(&input, &RemoteInput::sent, this, [&](const QByteArray &message, bool) { sent << message; });
+        const auto key = [&](QEvent::Type type, int qtKey, quint32 evdev, Qt::KeyboardModifiers modifiers = {}) {
+            QKeyEvent event(type, qtKey, modifiers, evdev + 8, 0, 0);
+            QCoreApplication::sendEvent(&input, &event);
+        };
+        input.setActive(true);
+
+        // Super+Tab opened the desktop's switcher, which took the keys and saw
+        // Super let go of; Shift is still down as the window gets them back.
+        key(QEvent::KeyPress, Qt::Key_Shift, 42);
+        key(QEvent::KeyPress, Qt::Key_Meta, 125, Qt::ShiftModifier);
+        sent.clear();
+        input.keyboardEntered({42});
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(false, "MetaLeft", protocol::Shift)}));
+        sent.clear();
+        input.keyboardLeft();
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(false, "ShiftLeft", 0)}));
+
+        // A chord's key let go of elsewhere doesn't swallow its next release
+        // here, which would leave it held on the host.
+        const Qt::KeyboardModifiers chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
+        key(QEvent::KeyPress, Qt::Key_Control, 29);
+        key(QEvent::KeyPress, Qt::Key_Alt, 56, Qt::ControlModifier);
+        key(QEvent::KeyPress, Qt::Key_Shift, 42, Qt::ControlModifier | Qt::AltModifier);
+        key(QEvent::KeyPress, Qt::Key_Z, 44, chord);
+        QVERIFY(!input.capturing());
+        input.keyboardLeft();
+        input.keyboardEntered({});
+        sent.clear();
+        key(QEvent::KeyPress, Qt::Key_Z, 44);
+        key(QEvent::KeyRelease, Qt::Key_Z, 44);
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyZ", 0), protocol::key(false, "KeyZ", 0)}));
+    }
+
     void thePointerLandsWhereThePictureIs() {
         QQuickWindow window;
         window.resize(400, 100);

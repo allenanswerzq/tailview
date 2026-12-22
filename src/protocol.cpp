@@ -186,6 +186,10 @@ QByteArray domCode(quint32 evdev) {
     return evdevToDom().value(evdev);
 }
 
+QList<quint32> evdevCodes() {
+    return evdevToDom().keys();
+}
+
 quint32 evdevCode(const QByteArray &code) {
     static const QHash<QByteArray, quint32> codes = [] {
         QHash<QByteArray, quint32> table;

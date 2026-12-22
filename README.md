@@ -34,6 +34,14 @@ The host listens on port 7450. For each request it asks `tailscale whois` who is
 
 A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API, and the `tailscale` command.
 
+Viewers' keys are typed on a keyboard the host makes in the kernel, through `/dev/uinput`, so a key remapper on the host, such as Kanata or keyd, maps them as it maps the host's own keys. Most systems let only root make one. This udev rule, in `/etc/udev/rules.d/70-tailview-uinput.rules`, lets the person at the screen make one too, as Steam's rule does for game controllers:
+
+```
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+```
+
+Without it, the host types on the desktop's virtual keyboard, which goes past any remapper, and says so when it starts.
+
 ## Watch one
 
 Open Tailview from the app launcher (Super + Space). It asks `tailscale status` which of your computers are online and lists each one sharing its screen, with its displays, the main one first. Pick a display and press Return.
@@ -62,7 +70,9 @@ While watching, every key goes to the remote computer except these, pressed with
 | F | Full screen |
 | S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, decode time, and lost packets |
 
-Super chords reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Ctrl+Alt+Shift+Z hands them back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming.
+Super chords, Super+Tab included, reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Only a binding made to ignore that request still acts here. Ctrl+Alt+Shift+Z hands the shortcuts back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming. If a launcher or switcher takes the keys from the window anyway, the keys you were holding are let go of on the remote computer.
+
+A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus.
 
 ## How it works
 
@@ -74,11 +84,11 @@ On the host, the screen goes from the compositor to the network without the CPU 
 - VA-API scales it to fit the viewer's screen, converts it to YUV, and encodes it as H.265 or H.264. Tailview tries the GPU's fixed-function encoder first, which keeps up with a 60 Hz screen where the shader-assisted one does a third of that, and falls back on GPUs without one.
 - When encoding takes longer than a frame, the next copy starts while the current frame encodes.
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
-- Keys arrive as physical key codes and are typed through a virtual keyboard that carries the desktop's own keymap, so the host's layout decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
+- Keys arrive as physical key codes. The host types them on a kernel keyboard of its own for each viewer, which its key remapper and its layout treat as one more keyboard. Without access to `/dev/uinput`, it types them on a virtual keyboard that carries the desktop's own keymap, so the layout still decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
 
 A screen of the viewer's own is a headless output Hyprland makes on the host's request socket, `TAILVIEW-1` and up, with a monitor rule set first so it starts at the viewer's size, scale, and refresh rate. Its size is the nearest Hyprland can make, no larger than the window: a whole number of logical pixels at a scale in 120ths, and even pixels for the encoder, within the largest picture the GPU's encoder says it takes. The host's own monitors are the ones the kernel lists as connectors; their settings are saved inside Hyprland while they mirror the screen, so a host that dies still leaves them to the next one to give back. Hyprland applies a monitor's settings on its next frame, so the host waits for each change to show in Hyprland's monitor list, and gives the monitors their settings back before the screen goes: a screen that goes while every other monitor mirrors it leaves Hyprland with no monitor in use, and focusing a window then, as Omarchy does when a monitor goes, crashes Hyprland. Windows are carried by their addresses, which stay the same while Omarchy renumbers workspaces by monitor. A viewer that drops out and reconnects finds its screen, and the windows on it, for as long as the host waits for a dropped viewer.
 
-On the viewer, Tailview's own RTP receiver puts the stream back together, asks for lost packets again, and asks for a keyframe after a loss it can't repair rather than showing a smeared picture. libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one, and hands it to a Qt Quick `VideoOutput`. Pointer moves go on a fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel.
+On the viewer, Tailview's own RTP receiver puts the stream back together, asks for lost packets again, and asks for a keyframe after a loss it can't repair rather than showing a smeared picture. libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one, and hands it to a Qt Quick `VideoOutput`. Pointer moves go on a fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel. The viewer also listens on a Wayland keyboard of its own for the compositor moving the keys away from its window: Qt hears of that only when the window stops being the active one, and a launcher that takes the keys over it doesn't make it stop.
 
 Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
 
