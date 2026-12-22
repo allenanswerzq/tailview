@@ -1,0 +1,115 @@
+# Tailview stress test
+
+Uses Tailview the way a restless person would, then checks that it keeps up.
+It runs a viewer on an agent display of this computer, so your own screen is
+left alone. It opens a screen of its own on the host and places two terminals
+there that log every byte they receive. Then it mixes these things in random
+order until the time runs out:
+
+- typing, bursts of hundreds of keys, mashing several keys at once, and holding
+  keys down so they repeat
+  (a burst stands for what the host gets after a network stall: every key
+  typed during the stall, all at once)
+- navigation keys and Ctrl, Alt and Shift chords
+- Super+Space, Super+Alt+Space and Super+Semicolon menus, each opened, moved
+  through and closed with Escape
+- Super+Tab, Super chords that Kanata turns into Ctrl, and Caps Lock held for
+  arrow keys
+- pointer glides, clicks, double and triple clicks, drags with and without
+  Alt, and smooth and notched scrolling
+- moving the focus to another local window and back, sometimes while a key or
+  modifier is still held
+- Tailview's own Ctrl+Alt+Shift chords: S for the numbers, Z for shortcuts, F
+  for fullscreen, which resizes the host's screen, and Q to disconnect, after
+  which the harness reconnects
+
+Every 15 seconds it stops and checks six things:
+
+- the viewer still shows the host
+- no key is held down on the host's Tailview keyboard or Kanata keyboard
+- no key remapper on the host (Kanata, keyd, kmonad or xremap) died or
+  restarted; if one did, the check keeps what its service logged
+- a typed marker reaches the host's terminal whole, and how long that took
+- the picture in the viewer changes
+- the pointer lands on the host where the viewer pointed
+
+When a check fails, it saves evidence and checks again after 5 and 15
+seconds, so a hiccup can be told apart from a lasting failure. If the failure
+lasts, it does what a person would: clicks back into the window, then
+reconnects. Typed text is also tracked between checks, so text that arrives
+late (a stall) or never arrives is counted.
+
+## Running it
+
+Pick a free agent display (hypr-watch agents) and the host's name as the
+viewer lists it:
+
+    tests/stress/stress.py --host omarchy-colorful-cvnb850i \
+        --display wayland-agent-009 --minutes 10
+
+Useful options:
+
+- --ssh NAME when ssh reaches the host under a different name
+- --seed N to repeat a run's choices
+- --check-every S to change the time between checks
+- --stall-ms MS to change how slow counts as a stall
+- --out DIR to choose where the records go
+
+By default, records go to ~/.local/state/tailview-stress/DATE-TIME/.
+
+The host needs python3, grim, alacritty and ssh access. Reading held keys
+needs the input group or passwordless sudo there. The viewer machine needs
+hyprctl, hypr-ui and grim for its agent display.
+
+Leave your own Tailview window alone while a run is going. The host has one
+keyboard focus for all of its screens, so your keys could reach the test
+terminals, and the test's keys could reach your windows.
+
+It sends nothing while you borrow its agent display, or while someone uses
+the host itself: the pointer moving off the test screen, or a window
+elsewhere taking the focus. It starts again after 15 quiet seconds
+(--quiet), and gives up after 15 minutes (--wait-people).
+
+## What it never does
+
+- Type while the host is locked. Keys sent to a lock screen count as failed
+  password attempts, so it waits for someone to unlock it.
+- Send input before the viewer has made a new screen on the host. If the row
+  it opened shows an existing screen instead, it disconnects and stops.
+- Press anything bound in the host's Hyprland. It reads the bindings when it
+  starts, checks every chord against them, and for Super chords also checks
+  the Ctrl chord that Kanata may turn them into. The menu chords are the only
+  exception, and those are always closed with Escape.
+- Press Ctrl+Alt with Delete, Backspace or a function key; the terminal keys
+  that start search, vi mode, hints or a new window; or anything that pastes
+  the clipboard.
+- Click in the top 8% of the screen, where the bar is.
+- Type or click while a menu or launcher is open on the test screen. It
+  closes it with Escape first, and if a window outside the test ends up with
+  the focus, it puts the focus back on its terminal.
+
+## What it writes
+
+- summary.txt and summary.json: counts, check results, failures, lost and
+  stalled text, and the latency of key to host terminal, key to picture
+  change, and pointer error
+- events.jsonl: every action and check, with times measured from the start
+- failure-NN/: for each failed check, the host's windows, layers, held keys,
+  Tailview's journal, and pictures of both the viewer and the host's screen
+- host-sink.bin and host-decoy.bin: every byte the host's terminals received
+- viewer.log and agent.err: output from the viewer and the host helper
+
+Exit status is 0 when everything passed, 1 when a check failed or text was
+lost, and 2 when the run could not start or had to stop.
+
+## The pieces
+
+- stress.py: the runner, on the viewer's machine
+- agent.py: copied to the host and run over ssh. It answers questions about
+  Hyprland, the lock, held keys, the terminals and the journal, and sends no
+  input.
+- sink.py: the logging terminal program, run on both machines
+- wlinput.py: a keyboard and pointer for a Wayland display in plain Python.
+  It uses the compositor's own keymap, so keys arrive as a real keyboard's
+  would.
+
