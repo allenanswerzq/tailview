@@ -1,0 +1,69 @@
+#pragma once
+
+// The hosts and their displays as one list for the window: a row per
+// display, grouped by host, and one row for a host added by hand that
+// doesn't answer, so it can be removed or tried again.
+
+#include <QAbstractListModel>
+#include <QJsonArray>
+#include <QStringList>
+#include <QUrl>
+
+struct HostEntry {
+    QString name;
+    QUrl url;
+    // A host in Direct mode wants its token; one on the tailnet doesn't.
+    QString token;
+    bool manual = false;
+    bool pending = true;
+    QString error;
+    QJsonArray displays;
+    QStringList codecs;
+};
+
+class HostModel : public QAbstractListModel {
+    Q_OBJECT
+    Q_PROPERTY(int count READ count NOTIFY countChanged)
+
+public:
+    enum Role {
+        HostNameRole = Qt::UserRole + 1,
+        HostUrlRole,
+        DisplayIdRole,
+        DisplayNameRole,
+        PixelWidthRole,
+        PixelHeightRole,
+        RefreshRateRole,
+        PrimaryRole,
+        ReachableRole,
+        PendingRole,
+        ErrorRole,
+        ManualRole,
+    };
+    struct Row {
+        int host = -1;
+        // -1 for the row of a host that has no displays to show.
+        int display = -1;
+    };
+
+    using QAbstractListModel::QAbstractListModel;
+
+    void setHosts(const QList<HostEntry> &hosts);
+    const QList<HostEntry> &hosts() const { return m_hosts; }
+    Row row(int index) const { return m_rows.value(index); }
+    int count() const { return int(m_rows.size()); }
+    // The row of this host's display, to keep the selection on it as the
+    // list changes, or -1.
+    Q_INVOKABLE int find(const QString &hostUrl, const QString &displayId) const;
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+signals:
+    void countChanged();
+
+private:
+    QList<HostEntry> m_hosts;
+    QList<Row> m_rows;
+};

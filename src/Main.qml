@@ -1,0 +1,557 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+import QtMultimedia
+import Tailview
+
+ApplicationWindow {
+    id: win
+    width: 960
+    height: 640
+    minimumWidth: 560
+    minimumHeight: 400
+    visible: true
+    title: watching && backend.displayName !== "" ? backend.hostName + " · " + backend.displayName : "Tailview"
+    color: watching ? "black" : theme.background
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property bool watching: backend.state !== "idle"
+    readonly property bool streaming: backend.state === "streaming"
+    // The list's single keys, off while a dialog or the remote screen has them.
+    readonly property bool listKeys: !watching && !help.opened && !adding.opened
+    property bool showStats: false
+
+    function connectCurrent() {
+        if (list.currentIndex < 0)
+            return
+        // As many pixels as this screen has, and no more: a bigger picture
+        // costs bandwidth and decoding for detail that can't be shown.
+        backend.connectTo(list.currentIndex, Screen.width * Screen.devicePixelRatio,
+                          Screen.height * Screen.devicePixelRatio)
+    }
+
+    function toast(text) {
+        toastLabel.text = text
+        toastBox.opacity = 1
+        toastTimer.restart()
+    }
+
+    onWatchingChanged: {
+        if (watching) {
+            videoLoader.active = true
+        } else {
+            if (visibility === Window.FullScreen)
+                showNormal()
+            showStats = false
+            toastBox.opacity = 0
+            list.forceActiveFocus()
+        }
+    }
+    onStreamingChanged: {
+        if (streaming) {
+            remoteInput.forceActiveFocus()
+            toast(qsTr("Ctrl+Alt+Shift with Q disconnects, Z frees the desktop's shortcuts, F fills the screen, S shows the numbers"))
+        }
+    }
+
+    Shortcut { sequence: "?"; enabled: !win.watching && !adding.opened; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: win.listKeys; onActivated: Qt.quit() }
+    Shortcut { sequence: "A"; enabled: win.listKeys; onActivated: adding.open() }
+    Shortcut { sequence: "R"; enabled: win.listKeys; onActivated: backend.refresh() }
+    // Space is the main action, as in every Omarchy app: watch the display.
+    Shortcut { sequence: "Return"; enabled: win.listKeys; onActivated: win.connectCurrent() }
+    Shortcut { sequences: ["Enter", "Space"]; enabled: win.listKeys; onActivated: win.connectCurrent() }
+    Shortcut {
+        sequences: ["Delete", "Backspace"]
+        enabled: win.listKeys && list.currentItem !== null && list.currentItem.manual
+        onActivated: backend.removeHost(list.currentIndex)
+    }
+    // Until the picture comes the keys are still the window's.
+    Shortcut { sequence: "Escape"; enabled: win.watching && !win.streaming; onActivated: backend.stop() }
+
+    // The hosts and their displays. Right-to-left languages mirror it; the
+    // Translator sets the application's layout direction.
+    Item {
+        anchors.fill: parent
+        visible: !win.watching
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 28
+            spacing: 16
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    text: "Tailview"
+                    font.pixelSize: 26
+                    font.weight: Font.DemiBold
+                }
+                Item { Layout.fillWidth: true }
+                BusyIndicator {
+                    objectName: "searching"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    padding: 0
+                    running: backend.searching
+                    visible: running
+                }
+                Label {
+                    text: qsTr("A adds · R looks again · ? keys")
+                    color: theme.colors.muted
+                }
+            }
+
+            Rectangle {
+                objectName: "message"
+                Layout.fillWidth: true
+                visible: backend.message !== ""
+                implicitHeight: messageLabel.implicitHeight + 24
+                radius: theme.radius
+                color: "transparent"
+                border.color: theme.colors.red
+
+                Label {
+                    id: messageLabel
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    text: backend.message
+                    color: theme.colors.red
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignLeft
+                    verticalAlignment: Text.AlignVCenter
+                }
+                TapHandler { onTapped: backend.dismissMessage() }
+            }
+
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                ListView {
+                    id: list
+                    objectName: "hosts"
+                    anchors.fill: parent
+                    clip: true
+                    focus: true
+                    model: backend.hosts
+                    boundsBehavior: Flickable.StopAtBounds
+                    highlightMoveDuration: 0
+                    keyNavigationEnabled: true
+                    section.property: "hostName"
+                    section.delegate: Label {
+                        required property string section
+                        width: ListView.view.width
+                        topPadding: 16
+                        bottomPadding: 6
+                        leftPadding: 16
+                        rightPadding: 16
+                        text: section
+                        horizontalAlignment: Text.AlignLeft
+                        color: theme.accent
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    // The list starts over whenever a host answers, so the
+                    // selection is found again by what it was.
+                    property string keptHost
+                    property string keptDisplay
+                    Connections {
+                        target: backend.hosts
+                        function onModelAboutToBeReset() {
+                            list.keptHost = list.currentItem ? list.currentItem.hostUrl : ""
+                            list.keptDisplay = list.currentItem ? list.currentItem.displayId : ""
+                        }
+                        function onModelReset() {
+                            const found = backend.hosts.find(list.keptHost, list.keptDisplay)
+                            list.currentIndex = found >= 0 ? found : (list.count > 0 ? 0 : -1)
+                        }
+                    }
+
+                    delegate: Item {
+                        id: row
+                        required property int index
+                        required property string hostUrl
+                        required property string displayId
+                        required property string displayName
+                        required property int pixelWidth
+                        required property int pixelHeight
+                        required property int refreshRate
+                        required property bool primary
+                        required property bool reachable
+                        required property bool pending
+                        required property string error
+                        required property bool manual
+
+                        width: ListView.view.width
+                        height: 60
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: theme.radius
+                            color: row.ListView.isCurrentItem ? theme.colors.selection : "transparent"
+                            border.color: hover.hovered && !row.ListView.isCurrentItem ? theme.colors.selection : "transparent"
+                        }
+
+                        ColumnLayout {
+                            anchors.left: parent.left
+                            anchors.right: tag.left
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: row.reachable ? row.displayName
+                                                    : row.pending ? qsTr("Asking the host…") : qsTr("Not reachable")
+                                font.pixelSize: 16
+                                elide: Text.ElideRight
+                                horizontalAlignment: Text.AlignLeft
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: row.reachable
+                                      ? (row.displayName !== row.displayId ? row.displayId + " · " : "")
+                                        + qsTr("%1 × %2 at %3 Hz").arg(row.pixelWidth).arg(row.pixelHeight).arg(row.refreshRate)
+                                      : row.error
+                                color: theme.colors.muted
+                                elide: Text.ElideRight
+                                horizontalAlignment: Text.AlignLeft
+                            }
+                        }
+
+                        Label {
+                            id: tag
+                            anchors.right: parent.right
+                            anchors.rightMargin: 16
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: row.primary ? qsTr("Main display") : row.manual && !row.reachable ? qsTr("Delete removes it") : ""
+                            color: theme.colors.muted
+                        }
+
+                        HoverHandler { id: hover }
+                        TapHandler {
+                            onTapped: {
+                                list.currentIndex = row.index
+                                list.forceActiveFocus()
+                                win.connectCurrent()
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    objectName: "empty"
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width, 420)
+                    visible: list.count === 0
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    color: theme.colors.muted
+                    text: backend.searching ? qsTr("Looking for TailRemote hosts on your tailnet…")
+                                            : qsTr("No TailRemote host answered on your tailnet. Press A to add one by its address.")
+                }
+            }
+        }
+    }
+
+    // The remote screen.
+    Item {
+        anchors.fill: parent
+        visible: win.watching
+
+        // Video starts Qt Multimedia, which costs the window's first second,
+        // so it's made with the first session and kept for the next.
+        Loader {
+            id: videoLoader
+            objectName: "videoLoader"
+            anchors.fill: parent
+            active: false
+            sourceComponent: VideoOutput {
+                fillMode: VideoOutput.PreserveAspectFit
+            }
+            onLoaded: backend.setVideoSink(item.videoSink)
+        }
+
+        RemoteInput {
+            id: remoteInput
+            objectName: "remoteInput"
+            anchors.fill: parent
+            target: backend
+            active: win.streaming
+            contentRect: videoLoader.item ? videoLoader.item.contentRect : Qt.rect(0, 0, width, height)
+            cursorName: backend.cursorName
+            cursorHidden: backend.cursorEmbedded
+            onDisconnectRequested: backend.stop()
+            onFullScreenRequested: win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen()
+            onStatsRequested: win.showStats = !win.showStats
+            onCaptureToggled: win.toast(capturing ? qsTr("Shortcuts go to %1").arg(backend.hostName)
+                                                  : qsTr("The desktop has its shortcuts back"))
+        }
+
+        Rectangle {
+            objectName: "connecting"
+            anchors.centerIn: parent
+            visible: win.watching && !win.streaming
+            width: connectingColumn.implicitWidth + 48
+            height: connectingColumn.implicitHeight + 40
+            radius: theme.radius
+            color: theme.background
+
+            ColumnLayout {
+                id: connectingColumn
+                anchors.centerIn: parent
+                spacing: 12
+
+                BusyIndicator {
+                    Layout.alignment: Qt.AlignHCenter
+                    running: parent.visible
+                }
+                Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: backend.state === "reconnecting" ? qsTr("Reconnecting to %1…").arg(backend.hostName)
+                                                           : qsTr("Connecting to %1…").arg(backend.hostName)
+                    font.pixelSize: 16
+                }
+                Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: qsTr("Esc stops")
+                    color: theme.colors.muted
+                }
+            }
+        }
+
+        Rectangle {
+            objectName: "stats"
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.margins: 12
+            visible: win.showStats && win.streaming
+            width: statsLabel.implicitWidth + 24
+            height: statsLabel.implicitHeight + 20
+            radius: theme.radius
+            color: Qt.rgba(0, 0, 0, 0.7)
+
+            Label {
+                id: statsLabel
+                readonly property var s: backend.stats
+                anchors.centerIn: parent
+                color: "white"
+                font.family: "monospace"
+                lineHeight: 1.2
+                text: [
+                    qsTr("%1 at %2 × %3").arg(s.codec || "").arg(s.width || 0).arg(s.height || 0),
+                    qsTr("%1 fps · %2 Mbit/s").arg(s.fps || 0).arg(s.mbps || 0),
+                    qsTr("Round trip %1 ms").arg(s.rttMs >= 0 ? s.rttMs : "–"),
+                    s.hardware ? qsTr("Decoded on the GPU in %1 ms").arg(s.decodeMs || 0)
+                               : qsTr("Decoded on the CPU in %1 ms").arg(s.decodeMs || 0),
+                    qsTr("Packets lost: %1 · recovered: %2").arg(s.lost || 0).arg(s.recovered || 0)
+                ].join("\n")
+            }
+        }
+
+        Rectangle {
+            id: toastBox
+            objectName: "toast"
+            anchors.top: parent.top
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.topMargin: 16
+            width: Math.min(parent.width - 48, toastLabel.implicitWidth + 32)
+            height: toastLabel.implicitHeight + 20
+            radius: theme.radius
+            color: theme.background
+            opacity: 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 200 } }
+
+            Label {
+                id: toastLabel
+                anchors.fill: parent
+                anchors.margins: 10
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                wrapMode: Text.Wrap
+            }
+            Timer {
+                id: toastTimer
+                interval: 5000
+                onTriggered: toastBox.opacity = 0
+            }
+        }
+    }
+
+    Popup {
+        id: adding
+        objectName: "addHost"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(win.width - 48, 480)
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        property bool invalid: false
+        function add() {
+            if (backend.addHost(address.text, token.text))
+                close()
+            else
+                invalid = true
+        }
+        onOpened: {
+            address.text = ""
+            token.text = ""
+            invalid = false
+            address.forceActiveFocus()
+        }
+        onClosed: list.forceActiveFocus()
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Add a host")
+                horizontalAlignment: Text.AlignLeft
+                font.pixelSize: 18
+                font.weight: Font.DemiBold
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Its name on your tailnet. A host in Direct mode needs its address on the network and its token.")
+                color: theme.colors.muted
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            TextField {
+                id: address
+                objectName: "address"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Name or address")
+                Material.roundedScale: theme.radius
+                onAccepted: adding.add()
+                onTextEdited: adding.invalid = false
+            }
+            TextField {
+                id: token
+                objectName: "token"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Token, for Direct mode")
+                echoMode: TextInput.Password
+                Material.roundedScale: theme.radius
+                onAccepted: adding.add()
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: adding.invalid
+                text: qsTr("That isn't an address.")
+                horizontalAlignment: Text.AlignLeft
+                color: theme.colors.red
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: adding.close()
+                }
+                Button {
+                    id: addButton
+                    objectName: "addButton"
+                    text: qsTr("Add")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    onClicked: adding.add()
+                    // A highlighted button colors its caption by Material's own
+                    // rule, not Material.foreground, so it can't read on every accent.
+                    contentItem: Label {
+                        text: addButton.text
+                        font: addButton.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: help
+        objectName: "help"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            spacing: 8
+            // A popup is not an Item and doesn't inherit the window's
+            // mirroring, so its content opts in.
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Repeater {
+                model: [
+                    { keys: "↑ ↓", action: qsTr("Pick a display") },
+                    { keys: "Enter", action: qsTr("Watch it") },
+                    { keys: "A", action: qsTr("Add a host by its address") },
+                    { keys: "Delete", action: qsTr("Remove a host added by hand") },
+                    { keys: "R", action: qsTr("Look for hosts again") },
+                    { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                    { keys: "Q", action: qsTr("Quit") },
+                    { keys: "", action: qsTr("While watching, with Ctrl+Alt+Shift held:") },
+                    { keys: "Q", action: qsTr("Disconnect") },
+                    { keys: "Z", action: qsTr("Give the desktop its shortcuts back, or take them again") },
+                    { keys: "F", action: qsTr("Full screen") },
+                    { keys: "S", action: qsTr("Show or hide the numbers") }
+                ]
+                delegate: RowLayout {
+                    required property var modelData
+                    spacing: 24
+
+                    Label {
+                        Layout.preferredWidth: 72
+                        visible: modelData.keys !== ""
+                        text: modelData.keys
+                        horizontalAlignment: Text.AlignLeft
+                        color: theme.accent
+                        font.bold: true
+                    }
+                    Label {
+                        Layout.topMargin: modelData.keys === "" ? 12 : 0
+                        text: modelData.action
+                        horizontalAlignment: Text.AlignLeft
+                        color: modelData.keys === "" ? theme.colors.muted : theme.foreground
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+cmake_minimum_required(VERSION 3.21)
+project(tailview LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# One private header: the window's Wayland surface, for the shortcuts inhibitor.
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Network Qml Quick QuickControls2 DBus Multimedia Test)
+find_package(PkgConfig REQUIRED)
+# The decoder links libavcodec itself: a remote screen needs one picture out
+# per frame in, with no queue in between, which the ffmpeg tool can't give.
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil)
+
+# The keyboard-shortcuts-inhibit protocol, so Super chords reach the remote
+# desktop rather than Hyprland while it has the keyboard.
+pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
+pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(inhibit_xml ${WAYLAND_PROTOCOLS_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml)
+set(inhibit_header ${CMAKE_BINARY_DIR}/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h)
+set(inhibit_code ${CMAKE_BINARY_DIR}/keyboard-shortcuts-inhibit-unstable-v1-protocol.c)
+add_custom_command(OUTPUT ${inhibit_header}
+  COMMAND ${WAYLAND_SCANNER} client-header ${inhibit_xml} ${inhibit_header} DEPENDS ${inhibit_xml})
+add_custom_command(OUTPUT ${inhibit_code}
+  COMMAND ${WAYLAND_SCANNER} private-code ${inhibit_xml} ${inhibit_code} DEPENDS ${inhibit_xml})
+
+# WebRTC without a browser. Arch packages an older libdatachannel than the
+# media handler API this needs, so a pinned copy is built into the binary.
+include(FetchContent)
+set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+FetchContent_Declare(libdatachannel
+  GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+  GIT_TAG v0.25.0
+  GIT_SHALLOW TRUE
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(libdatachannel)
+
+# Everything but main.cpp, shared by the app and the tests, so each source
+# compiles once and a new file in src/ needs no line here.
+file(GLOB tailview_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
+list(REMOVE_ITEM tailview_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+add_library(tailview_core STATIC ${tailview_sources} ${inhibit_header} ${inhibit_code})
+target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
+target_link_libraries(tailview_core PUBLIC
+  Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
+  Qt6::Multimedia PkgConfig::LIBAV PkgConfig::WAYLAND LibDataChannel::LibDataChannelStatic)
+target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+
+add_executable(tailview src/main.cpp src/resources.qrc)
+target_link_libraries(tailview PRIVATE tailview_core)
+
+# The tests load the real Main.qml, so they carry the resources too.
+enable_testing()
+add_executable(tailview_tests tests/tailview_tests.cpp src/resources.qrc)
+target_link_libraries(tailview_tests PRIVATE tailview_core Qt6::Test)
+add_test(NAME tailview_tests COMMAND tailview_tests)
+set_tests_properties(tailview_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+
+# `cmake --install build --prefix ~/.local` puts the app in the launcher
+# before it is packaged; a package installs the same files under /usr.
+include(GNUInstallDirs)
+install(TARGETS tailview RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES share/tailview.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES share/tailview.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)

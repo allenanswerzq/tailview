@@ -1,0 +1,412 @@
+#include "backend.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QSet>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QVideoFrame>
+#include <QVideoSink>
+
+#include <algorithm>
+
+#include "videodecoder.h"
+
+namespace {
+
+constexpr int kTailnetPort = 7443;
+constexpr int kDirectPort = 7444;
+// A peer that runs no host answers at once or never; this is "never".
+constexpr int kProbeTimeoutMs = 2500;
+
+QString settingsPath() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/tailview/hosts.conf";
+}
+
+// The main display first, then as the host lists them.
+QJsonArray mainFirst(const QJsonArray &displays) {
+    QJsonArray sorted;
+    for (const QJsonValue &display : displays)
+        if (display.toObject().value("primary").toBool())
+            sorted.append(display);
+    for (const QJsonValue &display : displays)
+        if (!display.toObject().value("primary").toBool())
+            sorted.append(display);
+    return sorted;
+}
+
+} // namespace
+
+Backend::Backend(QObject *parent)
+    : Backend(settingsPath(), QStandardPaths::findExecutable("tailscale"), parent) {}
+
+Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject *parent)
+    : QObject(parent),
+      m_settingsFile(settingsFile),
+      m_tailscale(tailscale),
+      m_network(new QNetworkAccessManager(this)),
+      m_decoder(new VideoDecoder(this)),
+      m_connection(new Connection(m_network, m_decoder, this)) {
+    m_clock.start();
+    m_statsTimer.setInterval(1000);
+    connect(&m_statsTimer, &QTimer::timeout, this, &Backend::updateStats);
+    connect(m_connection, &Connection::stateChanged, this, [this] {
+        const Connection::State state = m_connection->state();
+        if (state == Connection::State::Streaming && !m_statsTimer.isActive()) {
+            m_lastStatsMs = -1;
+            m_statsTimer.start();
+            updateStats();
+        } else if (state != Connection::State::Streaming) {
+            m_statsTimer.stop();
+        }
+        if (state == Connection::State::Idle) {
+            // The next session starts on a black screen, not this one's
+            // last picture.
+            if (m_sink)
+                m_sink->setVideoFrame({});
+            m_cursorName.clear();
+            m_cursorEmbedded = false;
+            emit cursorChanged();
+        }
+        emit stateChanged();
+    });
+    connect(m_connection, &Connection::ended, this, [this](const QString &reason) {
+        setMessage(reason);
+        refresh();
+    });
+    connect(m_connection, &Connection::cursorShapeChanged, this, [this](const QString &name) {
+        m_cursorName = name;
+        emit cursorChanged();
+    });
+    connect(m_connection, &Connection::cursorEmbeddedChanged, this, [this](bool embedded) {
+        m_cursorEmbedded = embedded;
+        emit cursorChanged();
+    });
+    loadManualHosts();
+    refresh();
+}
+
+Backend::~Backend() {
+    // Before the network it says goodbye over.
+    delete m_connection;
+}
+
+QString Backend::state() const {
+    switch (m_connection->state()) {
+    case Connection::State::Idle: return QStringLiteral("idle");
+    case Connection::State::Starting: return QStringLiteral("starting");
+    case Connection::State::Streaming: return QStringLiteral("streaming");
+    case Connection::State::Reconnecting: return QStringLiteral("reconnecting");
+    }
+    return QStringLiteral("idle");
+}
+
+QUrl Backend::hostUrl(const QString &address, bool direct) {
+    QString text = address.trimmed();
+    if (text.isEmpty() || text.contains(' '))
+        return {};
+    if (!text.contains("://"))
+        text.prepend(direct ? "http://" : "https://");
+    QUrl url(text, QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "http" && url.scheme() != "https"))
+        return {};
+    if (url.port() < 0)
+        url.setPort(url.scheme() == "https" ? kTailnetPort : kDirectPort);
+    url.setPath({});
+    url.setQuery(QString());
+    url.setFragment(QString());
+    url.setUserInfo({});
+    return url;
+}
+
+HostEntry *Backend::entry(const QUrl &url) {
+    for (HostEntry &host : m_hosts)
+        if (host.url == url)
+            return &host;
+    return nullptr;
+}
+
+void Backend::loadManualHosts() {
+    QSettings settings(m_settingsFile, QSettings::IniFormat);
+    const int count = settings.beginReadArray("hosts");
+    for (int i = 0; i < count; ++i) {
+        settings.setArrayIndex(i);
+        const QUrl url(settings.value("url").toString());
+        if (!url.isValid() || url.host().isEmpty() || entry(url))
+            continue;
+        HostEntry host;
+        host.name = url.host();
+        host.url = url;
+        host.token = settings.value("token").toString();
+        host.manual = true;
+        m_hosts.append(host);
+    }
+    settings.endArray();
+}
+
+void Backend::saveManualHosts() {
+    QDir().mkpath(QFileInfo(m_settingsFile).absolutePath());
+    {
+        QSettings settings(m_settingsFile, QSettings::IniFormat);
+        settings.beginWriteArray("hosts");
+        int i = 0;
+        for (const HostEntry &host : std::as_const(m_hosts)) {
+            if (!host.manual)
+                continue;
+            settings.setArrayIndex(i++);
+            settings.setValue("url", host.url.toString());
+            if (host.token.isEmpty())
+                settings.remove("token");
+            else
+                settings.setValue("token", host.token);
+        }
+        settings.endArray();
+    }
+    // A token opens the host's screen; only its owner reads it.
+    QFile::setPermissions(m_settingsFile, QFile::ReadOwner | QFile::WriteOwner);
+}
+
+void Backend::refresh() {
+    for (HostEntry &host : m_hosts)
+        if (host.manual)
+            probe(host.url);
+    if (!m_tailscale.isEmpty() && !m_process) {
+        auto *process = new QProcess(this);
+        m_process = process;
+        connect(process, &QProcess::finished, this, [this, process] {
+            process->deleteLater();
+            readTailnet(process->readAllStandardOutput());
+        });
+        connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart)
+                return;
+            process->deleteLater();
+            readTailnet({});
+        });
+        // Tailscale that hangs costs the list nothing but the tailnet.
+        QTimer::singleShot(4000, process, [process] { process->kill(); });
+        process->start(m_tailscale, {"status", "--json"});
+    }
+    publish();
+    updateSearching();
+}
+
+void Backend::readTailnet(const QByteArray &json) {
+    QSet<QUrl> online;
+    const QJsonObject peers = QJsonDocument::fromJson(json).object().value("Peer").toObject();
+    for (const QJsonValue &value : peers) {
+        const QJsonObject peer = value.toObject();
+        QString name = peer.value("DNSName").toString();
+        if (name.endsWith('.'))
+            name.chop(1);
+        if (!peer.value("Online").toBool() || name.isEmpty())
+            continue;
+        QUrl url;
+        url.setScheme("https");
+        url.setHost(name);
+        url.setPort(kTailnetPort);
+        online.insert(url);
+        if (HostEntry *host = entry(url)) {
+            if (!host->manual)
+                probe(url);
+            continue;
+        }
+        HostEntry host;
+        host.name = peer.value("HostName").toString(name.section('.', 0, 0));
+        host.url = url;
+        m_hosts.append(host);
+        probe(url);
+    }
+    m_hosts.removeIf([&](const HostEntry &host) { return !host.manual && !online.contains(host.url); });
+    // Cleared last: the probes above already count as searching.
+    m_process = nullptr;
+    publish();
+    updateSearching();
+}
+
+void Backend::probe(const QUrl &url) {
+    HostEntry *host = entry(url);
+    if (!host)
+        return;
+    host->pending = true;
+    const auto fetch = [this, url] {
+        hostapi::get(m_network, url, "/api/status", kProbeTimeoutMs, this,
+                     [this, url](const hostapi::Reply &reply) { probed(url, reply); });
+    };
+    if (host->token.isEmpty()) {
+        fetch();
+        return;
+    }
+    // Direct mode: the token buys a cookie, which the offer carries too.
+    hostapi::request(m_network, url, "POST", "/api/auth", {{"token", host->token}}, kProbeTimeoutMs, this,
+                     [this, url, fetch](const hostapi::Reply &reply) {
+                         if (reply.ok())
+                             fetch();
+                         else
+                             probed(url, reply);
+                     });
+}
+
+void Backend::probed(const QUrl &url, const hostapi::Reply &reply) {
+    HostEntry *host = entry(url);
+    if (!host)
+        return;
+    host->pending = false;
+    if (reply.ok() && reply.body.value("displays").isArray()) {
+        host->error.clear();
+        host->displays = mainFirst(reply.body.value("displays").toArray());
+        host->codecs.clear();
+        for (const QJsonValue &codec : reply.body.value("codecs").toArray())
+            host->codecs << codec.toString();
+        if (const QString name = reply.body.value("name").toString(); !name.isEmpty())
+            host->name = name;
+        if (host->displays.isEmpty())
+            host->error = tr("The host has no display to show.");
+    } else {
+        host->displays = {};
+        host->error = reply.ok() ? tr("This isn't a TailRemote host.") : reply.error;
+    }
+    publish();
+    updateSearching();
+}
+
+void Backend::publish() {
+    std::stable_sort(m_hosts.begin(), m_hosts.end(), [](const HostEntry &a, const HostEntry &b) {
+        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+    });
+    m_model.setHosts(m_hosts);
+}
+
+void Backend::updateSearching() {
+    const bool searching = m_process || std::any_of(m_hosts.cbegin(), m_hosts.cend(),
+                                                    [](const HostEntry &host) { return host.pending; });
+    if (searching != m_searching) {
+        m_searching = searching;
+        emit searchingChanged();
+    }
+}
+
+void Backend::connectTo(int row, int screenWidth, int screenHeight) {
+    const HostModel::Row at = m_model.row(row);
+    if (at.host < 0 || at.host >= m_model.hosts().size())
+        return;
+    const HostEntry host = m_model.hosts()[at.host];
+    if (at.display < 0) {
+        // A host that didn't answer: ask again.
+        probe(host.url);
+        updateSearching();
+        return;
+    }
+    const QJsonObject display = host.displays[at.display].toObject();
+    m_current.url = host.url;
+    m_current.hostName = host.name;
+    m_current.displayId = display.value("id").toString();
+    m_current.displayName = display.value("name").toString(m_current.displayId);
+    m_current.hostHasH265 = host.codecs.isEmpty() || host.codecs.contains("H265");
+    setMessage({});
+
+    Connection::Options options;
+    options.display = m_current.displayId;
+    options.hostHasH265 = m_current.hostHasH265;
+    options.maxSize = QSize(screenWidth, screenHeight);
+    m_decoder->setSink(m_sink);
+    m_connection->start(m_current.url, options);
+}
+
+void Backend::stop() {
+    m_connection->stop();
+    refresh();
+}
+
+bool Backend::addHost(const QString &address, const QString &token) {
+    const QUrl url = hostUrl(address, !token.trimmed().isEmpty());
+    if (!url.isValid())
+        return false;
+    if (HostEntry *host = entry(url)) {
+        host->manual = true;
+        host->token = token.trimmed();
+    } else {
+        HostEntry added;
+        added.name = url.host();
+        added.url = url;
+        added.token = token.trimmed();
+        added.manual = true;
+        m_hosts.append(added);
+    }
+    saveManualHosts();
+    probe(url);
+    publish();
+    updateSearching();
+    return true;
+}
+
+void Backend::removeHost(int row) {
+    const HostModel::Row at = m_model.row(row);
+    if (at.host < 0 || at.host >= m_model.hosts().size())
+        return;
+    const QUrl url = m_model.hosts()[at.host].url;
+    // One on the tailnet comes back with the next look around.
+    m_hosts.removeIf([&](const HostEntry &host) { return host.url == url && host.manual; });
+    saveManualHosts();
+    publish();
+    updateSearching();
+}
+
+void Backend::dismissMessage() {
+    setMessage({});
+}
+
+void Backend::setMessage(const QString &message) {
+    if (m_message == message)
+        return;
+    m_message = message;
+    emit messageChanged();
+}
+
+void Backend::setVideoSink(QObject *sink) {
+    m_sink = qobject_cast<QVideoSink *>(sink);
+    m_decoder->setSink(m_sink);
+}
+
+bool Backend::sendInput(const QByteArray &message) {
+    return m_connection->sendInput(message);
+}
+
+bool Backend::sendHover(const QByteArray &message) {
+    return m_connection->sendHover(message);
+}
+
+void Backend::updateStats() {
+    const VideoDecoder::Stats decoded = m_decoder->stats();
+    RtcSession::Stats session;
+    if (RtcSession *rtc = m_connection->session())
+        session = rtc->stats();
+    const qint64 now = m_clock.elapsed();
+    QVariantMap stats;
+    stats["codec"] = m_connection->codecName();
+    stats["width"] = decoded.size.width();
+    stats["height"] = decoded.size.height();
+    stats["hardware"] = decoded.hardware;
+    stats["decodeMs"] = qRound(decoded.decodeMs * 10) / 10.0;
+    stats["rttMs"] = session.roundTripMs;
+    stats["lost"] = qint64(session.video.lost);
+    stats["recovered"] = qint64(session.video.recovered);
+    stats["fps"] = 0;
+    stats["mbps"] = 0.0;
+    // A new session starts its counts over.
+    if (m_lastStatsMs >= 0 && now > m_lastStatsMs && decoded.decoded >= m_lastDecoded
+        && session.video.bytes >= m_lastBytes) {
+        const double seconds = (now - m_lastStatsMs) / 1000.0;
+        stats["fps"] = qRound((decoded.decoded - m_lastDecoded) / seconds);
+        stats["mbps"] = qRound((session.video.bytes - m_lastBytes) * 8 / seconds / 1e5) / 10.0;
+    }
+    m_lastStatsMs = now;
+    m_lastDecoded = decoded.decoded;
+    m_lastBytes = session.video.bytes;
+    m_stats = stats;
+    emit statsChanged();
+}
