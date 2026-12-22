@@ -20,6 +20,7 @@
 #include "probe.h"
 #include "remoteinput.h"
 #include "theme.h"
+#include "windowfit.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
@@ -73,6 +74,7 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend;
+    WindowFit windowFit;
     qmlRegisterType<RemoteInput>("Tailview", 1, 0, "RemoteInput");
 
     QQmlApplicationEngine engine;
@@ -80,6 +82,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("windowFit", &windowFit);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

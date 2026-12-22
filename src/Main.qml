@@ -9,8 +9,9 @@ ApplicationWindow {
     id: win
     width: 960
     height: 640
-    minimumWidth: 560
-    minimumHeight: 400
+    // Smaller while watching, so the window can take a wide picture's shape.
+    minimumWidth: watching ? 320 : 560
+    minimumHeight: watching ? 180 : 400
     visible: true
     title: watching && backend.displayName !== "" ? backend.hostName + " · " + backend.displayName : "Tailview"
     color: watching ? "black" : theme.background
@@ -36,6 +37,14 @@ ApplicationWindow {
                           Screen.height * Screen.devicePixelRatio)
     }
 
+    // The window takes the picture's shape when it floats (WindowFit).
+    function fitToPicture() {
+        const video = videoLoader.item
+        if (!streaming || !video || video.sourceRect.width <= 0 || video.sourceRect.height <= 0)
+            return
+        windowFit.fit(win, Qt.size(video.sourceRect.width, video.sourceRect.height))
+    }
+
     function toast(text) {
         toastLabel.text = text
         toastBox.opacity = 1
@@ -55,6 +64,7 @@ ApplicationWindow {
     }
     onStreamingChanged: {
         if (streaming) {
+            fitToPicture()
             remoteInput.forceActiveFocus()
             toast(qsTr("Ctrl+Alt+Shift with Q disconnects, Z frees the desktop's shortcuts, F fills the screen, S shows the numbers"))
         }
@@ -281,6 +291,7 @@ ApplicationWindow {
             active: false
             sourceComponent: VideoOutput {
                 fillMode: VideoOutput.PreserveAspectFit
+                onSourceRectChanged: win.fitToPicture()
             }
             onLoaded: backend.setVideoSink(item.videoSink)
         }

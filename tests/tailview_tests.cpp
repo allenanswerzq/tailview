@@ -38,6 +38,7 @@
 #include "videoreceiver.h"
 #include "theme.h"
 #include "translator.h"
+#include "windowfit.h"
 
 namespace {
 
@@ -772,6 +773,46 @@ private slots:
         QTRY_COMPARE(theme.radius(), 8);
     }
 
+    void aWindowTakesThePicturesShape() {
+        // Its width kept and its height fitted, unless that's too tall.
+        QCOMPARE(WindowFit::fitted({960, 640}, {1920, 1080}, {2000, 1400}), QSize(960, 540));
+        QCOMPARE(WindowFit::fitted({960, 640}, {1440, 1080}, {2000, 1400}), QSize(960, 720));
+        QCOMPARE(WindowFit::fitted({1200, 800}, {1080, 1920}, {1600, 900}), QSize(506, 900));
+        QCOMPARE(WindowFit::fitted({960, 640}, {}, {2000, 1400}), QSize(960, 640));
+    }
+
+    void onlyAFloatingWindowChangesShape() {
+        for (const bool floating : {true, false}) {
+            QTemporaryDir hypr;
+            const QString command = fakeHyprctl(hypr.path());
+            QVERIFY(write(hypr.filePath("response.json"),
+                          QString("[{\"pid\":1,\"floating\":true,\"fullscreen\":0},"
+                                  "{\"pid\":%1,\"floating\":%2,\"fullscreen\":0}]")
+                              .arg(QCoreApplication::applicationPid())
+                              .arg(floating ? "true" : "false")
+                              .toUtf8()));
+            QWindow window;
+            window.setMinimumSize({200, 150});
+            window.resize(480, 400);
+            window.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+            WindowFit fit(nullptr, command);
+            fit.fit(&window, {1920, 1080});
+            QTRY_COMPARE(lines(hypr.filePath("calls")), 1);
+            if (floating) {
+                QTRY_COMPARE(window.size(), QSize(480, 270));
+                // The limits are let go once the window has its shape.
+                QTRY_COMPARE(window.minimumSize(), QSize(200, 150));
+                QCOMPARE(window.size(), QSize(480, 270));
+            } else {
+                QTest::qWait(700);
+                QCOMPARE(window.size(), QSize(480, 400));
+                QCOMPARE(window.minimumSize(), QSize(200, 150));
+            }
+        }
+    }
+
     void translatorFallsBackToEnglish() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language", dir.path());
@@ -905,6 +946,8 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        WindowFit windowFit;
+        engine.rootContext()->setContextProperty("windowFit", &windowFit);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
