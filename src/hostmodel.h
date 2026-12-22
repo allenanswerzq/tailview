@@ -1,7 +1,8 @@
 #pragma once
 
 // The hosts and their displays as one list for the window: a row per
-// display, grouped by host, and one row for a host added by hand that
+// display, grouped by host, led by a row for a screen of the viewer's own
+// where the host can make one, and one row for a host added by hand that
 // doesn't answer, so it can be removed or tried again.
 
 #include <QAbstractListModel>
@@ -17,6 +18,8 @@ struct HostEntry {
     QString error;
     QJsonArray displays;
     QStringList codecs;
+    // Whether the host makes a screen for each viewer.
+    bool screens = false;
 };
 
 class HostModel : public QAbstractListModel {
@@ -37,11 +40,14 @@ public:
         PendingRole,
         ErrorRole,
         ManualRole,
+        MadeScreenRole,
     };
     struct Row {
         int host = -1;
-        // -1 for the row of a host that has no displays to show.
+        // -1 for the row of a host that has no displays to show, and for
+        // the screen it makes.
         int display = -1;
+        bool made = false;
     };
 
     using QAbstractListModel::QAbstractListModel;

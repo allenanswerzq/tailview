@@ -40,6 +40,9 @@ Connection::Connection(QNetworkAccessManager *network, VideoDecoder *decoder, QO
         m_watchdog.stop();
         m_rtc->sendText("video-ready");
         setState(State::Streaming);
+        // The window may have changed while the session started.
+        if (m_options.screen.isValid() && m_options.screen != m_screenAsked)
+            sendScreen();
     });
     connect(decoder, &VideoDecoder::keyframeNeeded, this, [this] {
         if (m_rtc) {
@@ -79,10 +82,15 @@ void Connection::setState(State state) {
 }
 
 void Connection::retire(bool tellHost) {
+    // Starting over, the host isn't told: the next offer takes the session's
+    // place, and the screen made for it with its windows. The id stays, for
+    // the goodbye should no session come of it.
     if (tellHost && !m_sessionId.isEmpty() && m_network)
         hostapi::request(m_network, m_host, "DELETE", "/api/sessions/" + m_sessionId, {}, 5000, m_network,
                          [](const hostapi::Reply &) {});
-    m_sessionId.clear();
+    if (tellHost)
+        m_sessionId.clear();
+    m_screenPending = false;
     if (m_rtc) {
         // The session may be the one emitting right now; it goes once its
         // signal returns.
@@ -94,7 +102,7 @@ void Connection::retire(bool tellHost) {
 
 void Connection::open() {
     const int generation = ++m_generation;
-    retire(true);
+    retire(false);
     m_hasPicture = false;
     m_watchdogStrikes = 0;
     if (m_decoder)
@@ -136,10 +144,15 @@ void Connection::open() {
     }
     QJsonObject body{
         {"sdp", offer},
-        {"displayID", m_options.display},
         {"fps", m_options.fps},
         {"clientId", m_clientId},
     };
+    if (m_options.screen.isValid()) {
+        body["screen"] = m_options.screen.toJson();
+        m_screenAsked = m_options.screen;
+    } else {
+        body["displayID"] = m_options.display;
+    }
     switch (m_options.codec) {
     case CodecChoice::H264: body["codec"] = "H264"; break;
     case CodecChoice::H265: body["codec"] = "H265"; break;
@@ -179,7 +192,7 @@ void Connection::retry(const QString &why, bool counts) {
     ++m_generation;
     m_watchdog.stop();
     m_dropped.stop();
-    retire(true);
+    retire(false);
     setState(State::Reconnecting);
     m_retry.start(counts ? 400 * m_attempts : 0);
 }
@@ -204,6 +217,33 @@ void Connection::hostMessage(const QByteArray &data, bool text) {
         emit cursorEmbeddedChanged(message.value("embedded").toBool());
     else if (type == "ended")
         finish(message.value("reason").toString());
+    else if (type == "screen") {
+        // The host has done the last change; the window may have changed since.
+        m_screenPending = false;
+        if (m_options.screen.isValid() && m_options.screen != m_screenAsked)
+            sendScreen();
+    }
+}
+
+void Connection::fitScreen(const ScreenSpec &screen) {
+    if (!m_options.screen.isValid() || !screen.isValid() || screen == m_options.screen)
+        return;
+    // Kept for the next offer too, should the session start over.
+    m_options.screen = screen;
+    if (m_state == State::Streaming && !m_screenPending)
+        sendScreen();
+}
+
+void Connection::sendScreen() {
+    if (!m_rtc)
+        return;
+    QJsonObject message = m_options.screen.toJson();
+    message["type"] = "screen";
+    // False can mean queued as well as closed; a closed channel ends the
+    // session, and the next one starts with nothing pending.
+    m_rtc->sendText(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
+    m_screenAsked = m_options.screen;
+    m_screenPending = true;
 }
 
 QString Connection::codecName() const {

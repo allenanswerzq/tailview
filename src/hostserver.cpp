@@ -162,12 +162,20 @@ HostServer::HostServer(const Options &options, Hooks hooks, QObject *parent)
 }
 
 HostServer::~HostServer() {
-    // Each session ends as it goes, and nothing here should hear of it.
+    // Each session ends as it goes, and nothing here should hear of it; the
+    // screens made for them go too.
     const QList<HostSession *> sessions = m_sessions;
     m_sessions.clear();
     for (HostSession *session : sessions) {
         session->disconnect(this);
+        const QString screen = session->takeScreen();
         delete session;
+        if (!screen.isEmpty())
+            m_hooks.removeScreen(screen);
+    }
+    for (const QString &clientId : m_parked.keys()) {
+        if (const QString screen = unpark(clientId); !screen.isEmpty())
+            m_hooks.removeScreen(screen);
     }
 }
 
@@ -265,7 +273,17 @@ void HostServer::route(QTcpSocket *socket, const Request &request) {
         const QString id = request.path.mid(int(qstrlen("/api/sessions/")));
         for (HostSession *session : std::as_const(m_sessions)) {
             if (session->id() == id) {
+                // A goodbye: the screen made for the viewer goes at once.
+                if (const QString screen = session->takeScreen(); !screen.isEmpty())
+                    m_hooks.removeScreen(screen);
                 session->end(QStringLiteral("The viewer closed it."));
+                return respond(socket, 200, {{"ended", true}});
+            }
+        }
+        // The viewer's goodbye came after its connection closed.
+        for (auto parked = m_parked.cbegin(); parked != m_parked.cend(); ++parked) {
+            if (parked->session == id) {
+                m_hooks.removeScreen(unpark(parked.key()));
                 return respond(socket, 200, {{"ended", true}});
             }
         }
@@ -292,6 +310,7 @@ void HostServer::status(QTcpSocket *socket) {
                 {"app", "tailview"},
                 {"codecs", QJsonArray::fromStringList(m_hooks.codecs)},
                 {"displays", displays},
+                {"screens", canMakeScreens()},
                 {"sessions", sessionCount()},
             });
 }
@@ -302,18 +321,6 @@ void HostServer::offer(QTcpSocket *socket, const QByteArray &body) {
     if (sdp.isEmpty())
         return respondError(socket, 400, QStringLiteral("The offer has no SDP."));
 
-    const QList<DisplayInfo> displays = m_hooks.displays();
-    if (displays.isEmpty())
-        return respondError(socket, 503, QStringLiteral("This computer has no screen to share right now."));
-    const QString wanted = json.value("displayID").toString();
-    auto display = std::find_if(displays.begin(), displays.end(), [&](const DisplayInfo &info) {
-        return wanted.isEmpty() ? info.primary : info.id == wanted;
-    });
-    if (display == displays.end() && wanted.isEmpty())
-        display = displays.begin();
-    if (display == displays.end())
-        return respondError(socket, 404, QStringLiteral("There is no display named %1 here.").arg(wanted));
-
     const QString codec = chooseCodec(offeredCodecs(sdp), m_hooks.codecs, json.value("codec").toString(),
                                       json.value("preferredCodec").toString());
     if (codec.isEmpty())
@@ -322,15 +329,79 @@ void HostServer::offer(QTcpSocket *socket, const QByteArray &body) {
                                 .arg(m_hooks.codecs.join(QStringLiteral(", "))));
 
     StreamRequest request;
-    request.display = display->id;
     request.codec = codec == QLatin1String("H265") ? VideoCodec::H265 : VideoCodec::H264;
-    request.fps = std::clamp(json.value("fps").toInt(60), 1, 120);
-    const QSize maxSize(json.value("maxWidth").toInt(), json.value("maxHeight").toInt());
-    if (maxSize.width() >= 16 && maxSize.height() >= 16)
-        request.maxSize = maxSize;
+    // Up to the viewer's own refresh rate.
+    request.fps = std::clamp(json.value("fps").toInt(60), 1, 240);
 
-    // One session per viewer, and only so many at once.
+    if (!json.value("screen").isObject()) {
+        const QList<DisplayInfo> displays = m_hooks.displays();
+        if (displays.isEmpty())
+            return respondError(socket, 503, QStringLiteral("This computer has no screen to share right now."));
+        const QString wanted = json.value("displayID").toString();
+        auto display = std::find_if(displays.begin(), displays.end(), [&](const DisplayInfo &info) {
+            return wanted.isEmpty() ? info.primary : info.id == wanted;
+        });
+        if (display == displays.end() && wanted.isEmpty())
+            display = displays.begin();
+        if (display == displays.end())
+            return respondError(socket, 404, QStringLiteral("There is no display named %1 here.").arg(wanted));
+        request.display = display->id;
+        // No more than the viewer can show, or the encoder can take.
+        const QSize viewerMax(json.value("maxWidth").toInt(), json.value("maxHeight").toInt());
+        const QSize encoderMax = limit(request.codec);
+        if (viewerMax.width() >= 16 && viewerMax.height() >= 16)
+            request.maxSize = encoderMax.isEmpty() ? viewerMax : viewerMax.boundedTo(encoderMax);
+        else
+            request.maxSize = encoderMax;
+        return startSession(socket, json, request, codec, {}, {});
+    }
+
+    // A screen of the viewer's own, its picture sent as it is.
+    if (!canMakeScreens())
+        return respondError(socket, 400, QStringLiteral("This computer can't make a screen for a viewer."));
+    const ScreenSpec spec = ScreenSpec::fitted(ScreenSpec::fromJson(json.value("screen").toObject()), limit(request.codec));
+    if (!spec.isValid())
+        return respondError(socket, 400, QStringLiteral("That isn't a screen this computer can make."));
+
+    // A viewer starting over keeps its screen, and the windows on it.
     const QString clientId = json.value("clientId").toString();
+    const int generation = ++m_offers[clientId];
+    QString kept = clientId.isEmpty() ? QString() : unpark(clientId);
+    for (HostSession *session : std::as_const(m_sessions)) {
+        if (!clientId.isEmpty() && session->clientId() == clientId && !session->screen().isEmpty() && kept.isEmpty())
+            kept = session->takeScreen();
+    }
+    QPointer<HostServer> self(this);
+    QPointer<QTcpSocket> guard(socket);
+    auto made = [self, guard, json, request, codec, spec, clientId, generation](const QString &display,
+                                                                                 const QString &error) {
+        if (!self)
+            return;
+        // The viewer gave up on this offer, or made another since.
+        if (!guard || self->m_offers.value(clientId) != generation) {
+            if (!display.isEmpty())
+                self->m_hooks.removeScreen(display);
+            return;
+        }
+        if (!error.isEmpty() || display.isEmpty()) {
+            if (!display.isEmpty())
+                self->m_hooks.removeScreen(display);
+            return self->respondError(guard, 503, QStringLiteral("Couldn't make a screen: %1").arg(error));
+        }
+        StreamRequest made = request;
+        made.display = display;
+        self->startSession(guard, json, made, codec, display, spec);
+    };
+    if (!kept.isEmpty())
+        m_hooks.resizeScreen(kept, spec, [kept, made](const QString &error) { made(kept, error); });
+    else
+        m_hooks.makeScreen(spec, made);
+}
+
+void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, const StreamRequest &request,
+                              const QString &codec, const QString &screen, const ScreenSpec &spec) {
+    // One session per viewer, and only so many at once.
+    const QString clientId = offer.value("clientId").toString();
     if (!clientId.isEmpty()) {
         for (HostSession *session : QList<HostSession *>(m_sessions)) {
             if (session->clientId() == clientId)
@@ -344,31 +415,98 @@ void HostServer::offer(QTcpSocket *socket, const QByteArray &body) {
     }
 
     std::unique_ptr<VideoSource> source = m_hooks.source ? m_hooks.source(request) : nullptr;
-    if (!source)
-        return respondError(socket, 500, QStringLiteral("Can't capture %1.").arg(display->id));
-    std::unique_ptr<InputSink> input = m_hooks.input ? m_hooks.input(display->id) : nullptr;
+    if (!source) {
+        if (!screen.isEmpty())
+            m_hooks.removeScreen(screen);
+        return respondError(socket, 500, QStringLiteral("Can't capture %1.").arg(request.display));
+    }
+    std::unique_ptr<InputSink> input = m_hooks.input ? m_hooks.input(request.display) : nullptr;
 
     const QString id = randomId();
     const QString peer = TailnetGuard::plain(socket->peerAddress()).toString();
     auto *session = new HostSession(id, clientId, request, std::move(source), std::move(input), this);
+    session->setScreen(screen);
     m_sessions.append(session);
     connect(session, &HostSession::ended, this, [this, session, peer](const QString &why) {
         emit note(QStringLiteral("%1 stopped watching %2: %3").arg(peer, session->display(),
                                                        why.isEmpty() ? QStringLiteral("closed") : why));
+        // Its screen waits for the viewer to come back, unless the viewer
+        // said goodbye or took it into a new session already.
+        if (const QString screen = session->takeScreen(); !screen.isEmpty())
+            park(session, screen);
         removeSession(session);
     });
+    connect(session, &HostSession::screenWanted, this,
+            [this, session](const ScreenSpec &wanted) { resizeScreen(session, wanted); });
     emit sessionsChanged(sessionCount());
-    emit note(QStringLiteral("%1 watches %2 (%3, %4 fps)").arg(peer, request.display, codec).arg(request.fps));
+    if (screen.isEmpty())
+        emit note(QStringLiteral("%1 watches %2 (%3, %4 fps)").arg(peer, request.display, codec).arg(request.fps));
+    else
+        emit note(QStringLiteral("%1 watches a screen of its own, %2 × %3 at scale %4 (%5, %6 fps)")
+                      .arg(peer)
+                      .arg(spec.pixels.width())
+                      .arg(spec.pixels.height())
+                      .arg(spec.scale)
+                      .arg(codec)
+                      .arg(request.fps));
 
     QPointer<QTcpSocket> guard(socket);
     const QHostAddress local = TailnetGuard::plain(socket->localAddress());
-    session->answer(sdp, local, [this, guard, id, codec](const QString &answer, const QString &error) {
-        if (!guard)
-            return;
-        if (!error.isEmpty())
-            return respondError(guard, 500, error);
-        respond(guard, 200, {{"sessionID", id}, {"sdp", answer}, {"codec", codec}});
+    QJsonObject reply{{"sessionID", id}, {"codec", codec}};
+    if (!screen.isEmpty())
+        reply["screen"] = spec.toJson();
+    session->answer(offer.value("sdp").toString(), local,
+                    [this, guard, reply](const QString &answer, const QString &error) {
+                        if (!guard)
+                            return;
+                        if (!error.isEmpty())
+                            return respondError(guard, 500, error);
+                        QJsonObject body = reply;
+                        body["sdp"] = answer;
+                        respond(guard, 200, body);
+                    });
+}
+
+void HostServer::resizeScreen(HostSession *session, const ScreenSpec &wanted) {
+    const ScreenSpec spec = ScreenSpec::fitted(wanted, limit(session->codec()));
+    if (session->screen().isEmpty() || !spec.isValid()) {
+        session->screenApplied(spec, QStringLiteral("That isn't a screen this computer can make."));
+        return;
+    }
+    QPointer<HostSession> guard(session);
+    m_hooks.resizeScreen(session->screen(), spec, [guard, spec](const QString &error) {
+        if (guard && !guard->hasEnded())
+            guard->screenApplied(spec, error);
     });
+}
+
+void HostServer::park(HostSession *session, const QString &screen) {
+    const QString clientId = session->clientId();
+    if (clientId.isEmpty()) {
+        m_hooks.removeScreen(screen);
+        return;
+    }
+    if (const QString older = unpark(clientId); !older.isEmpty())
+        m_hooks.removeScreen(older);
+    auto *limit = new QTimer(this);
+    limit->setSingleShot(true);
+    connect(limit, &QTimer::timeout, this, [this, clientId] {
+        if (const QString screen = unpark(clientId); !screen.isEmpty())
+            m_hooks.removeScreen(screen);
+    });
+    limit->start(HostSession::kDropLimitMs);
+    m_parked.insert(clientId, {screen, session->id(), limit});
+}
+
+QString HostServer::unpark(const QString &clientId) {
+    const Parked parked = m_parked.take(clientId);
+    if (parked.limit)
+        parked.limit->deleteLater();
+    return parked.screen;
+}
+
+QSize HostServer::limit(VideoCodec codec) const {
+    return m_hooks.limits.value(codec == VideoCodec::H265 ? QStringLiteral("H265") : QStringLiteral("H264"));
 }
 
 void HostServer::respond(QTcpSocket *socket, int code, const QJsonObject &body) {

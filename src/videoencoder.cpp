@@ -12,6 +12,7 @@ extern "C" {
 #include <libavfilter/buffersrc.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
+#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
@@ -99,6 +100,30 @@ QStringList VideoEncoder::hardwareCodecs(const QString &renderNode) {
             codecs << (codec == VideoCodec::H265 ? QStringLiteral("H265") : QStringLiteral("H264"));
     }
     return codecs;
+}
+
+QSize VideoEncoder::hardwareLimit(const QString &renderNode, VideoCodec codec) {
+    AVBufferRef *device = nullptr;
+    if (renderNode.isEmpty()
+        || av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, renderNode.toUtf8().constData(), nullptr, 0) < 0)
+        return {};
+    const auto *context =
+        static_cast<const AVVAAPIDeviceContext *>(reinterpret_cast<AVHWDeviceContext *>(device->data)->hwctx);
+    const VAProfile profile = codec == VideoCodec::H265 ? VAProfileHEVCMain : VAProfileH264High;
+    // The encoder opens on either entry point (openCodec), so the larger
+    // limit of the two is the one that holds.
+    QSize limit;
+    for (const VAEntrypoint entrypoint : {VAEntrypointEncSliceLP, VAEntrypointEncSlice}) {
+        VAConfigAttrib attributes[2] = {{VAConfigAttribMaxPictureWidth, 0}, {VAConfigAttribMaxPictureHeight, 0}};
+        if (vaGetConfigAttributes(context->display, profile, entrypoint, attributes, 2) != VA_STATUS_SUCCESS)
+            continue;
+        if (attributes[0].value == VA_ATTRIB_NOT_SUPPORTED || attributes[1].value == VA_ATTRIB_NOT_SUPPORTED
+            || attributes[0].value == 0 || attributes[1].value == 0)
+            continue;
+        limit = limit.expandedTo(QSize(int(attributes[0].value), int(attributes[1].value)));
+    }
+    av_buffer_unref(&device);
+    return limit;
 }
 
 bool VideoEncoder::openHardware(const Settings &settings, const QString &renderNode, uint32_t format, QSize size,

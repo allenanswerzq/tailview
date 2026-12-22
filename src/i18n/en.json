@@ -45,5 +45,7 @@
   "WebRTC couldn't start: %1": "WebRTC couldn't start: %1",
   "The host answered with something other than JSON.": "The host answered with something other than JSON.",
   "WebRTC made no offer.": "WebRTC made no offer.",
-  "The host answered without H.264 or H.265 video.": "The host answered without H.264 or H.265 video."
+  "The host answered without H.264 or H.265 video.": "The host answered without H.264 or H.265 video.",
+  "A screen of its own": "A screen of its own",
+  "Sized to this window, and resized with it": "Sized to this window, and resized with it"
 }

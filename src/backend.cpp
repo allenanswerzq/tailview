@@ -13,6 +13,7 @@
 #include <QVideoSink>
 
 #include <algorithm>
+#include <cmath>
 
 #include "videodecoder.h"
 
@@ -246,12 +247,14 @@ void Backend::probed(const QUrl &url, const hostapi::Reply &reply) {
         host->codecs.clear();
         for (const QJsonValue &codec : reply.body.value("codecs").toArray())
             host->codecs << codec.toString();
+        host->screens = reply.body.value("screens").toBool();
         if (const QString name = reply.body.value("name").toString(); !name.isEmpty())
             host->name = name;
-        if (host->displays.isEmpty())
+        if (host->displays.isEmpty() && !host->screens)
             host->error = tr("The host has no display to show.");
     } else {
         host->displays = {};
+        host->screens = false;
         host->error = reply.ok() ? tr("This computer isn't sharing its screen.") : reply.error;
     }
     publish();
@@ -274,31 +277,58 @@ void Backend::updateSearching() {
     }
 }
 
-void Backend::connectTo(int row, int screenWidth, int screenHeight) {
+ScreenSpec Backend::screenFor(const QVariantMap &viewer) {
+    ScreenSpec spec;
+    spec.pixels = QSize(viewer.value("width").toInt(), viewer.value("height").toInt());
+    spec.scale = viewer.value("scale", 1.0).toDouble();
+    spec.refreshRate = viewer.value("refreshRate").toDouble();
+    return spec.isValid() ? spec : ScreenSpec();
+}
+
+void Backend::connectTo(int row, const QVariantMap &viewer) {
     const HostModel::Row at = m_model.row(row);
     if (at.host < 0 || at.host >= m_model.hosts().size())
         return;
     const HostEntry host = m_model.hosts()[at.host];
-    if (at.display < 0) {
+    if (at.display < 0 && !at.made) {
         // A host that didn't answer: ask again.
         probe(host.url);
         updateSearching();
         return;
     }
-    const QJsonObject display = host.displays[at.display].toObject();
+    Connection::Options options;
+    if (at.made) {
+        options.screen = screenFor(viewer);
+        if (!options.screen.isValid())
+            return;
+        m_current.displayId.clear();
+        m_current.displayName = tr("A screen of its own");
+    } else {
+        const QJsonObject display = host.displays[at.display].toObject();
+        m_current.displayId = display.value("id").toString();
+        m_current.displayName = display.value("name").toString(m_current.displayId);
+        // As many pixels as the viewer's screen has, and no more: a bigger
+        // picture costs bandwidth and decoding for detail that can't be shown.
+        options.maxSize = QSize(viewer.value("screenWidth").toInt(), viewer.value("screenHeight").toInt());
+    }
     m_current.url = host.url;
     m_current.hostName = host.name;
-    m_current.displayId = display.value("id").toString();
-    m_current.displayName = display.value("name").toString(m_current.displayId);
     m_current.hostHasH265 = host.codecs.isEmpty() || host.codecs.contains("H265");
+    m_current.madeScreen = at.made;
     setMessage({});
 
-    Connection::Options options;
     options.display = m_current.displayId;
     options.hostHasH265 = m_current.hostHasH265;
-    options.maxSize = QSize(screenWidth, screenHeight);
+    // As many pictures a second as the viewer's screen shows.
+    if (const double rate = viewer.value("refreshRate").toDouble(); rate >= 1)
+        options.fps = int(std::lround(rate));
     m_decoder->setSink(m_sink);
     m_connection->start(m_current.url, options);
+}
+
+void Backend::fitScreen(const QVariantMap &viewer) {
+    if (m_current.madeScreen)
+        m_connection->fitScreen(screenFor(viewer));
 }
 
 void Backend::stop() {

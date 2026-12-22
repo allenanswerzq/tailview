@@ -17,8 +17,6 @@ constexpr size_t kMaxFragment = 1100;
 constexpr size_t kNackHistory = 2048;
 constexpr int kGatherLimitMs = 2000;
 constexpr int kConnectLimitMs = 20000;
-// Wi-Fi blinks; a viewer gone this long is gone.
-constexpr int kDropLimitMs = 8000;
 
 struct VideoOffer {
     std::string mid;
@@ -259,8 +257,21 @@ void HostSession::channelArrived(const std::shared_ptr<rtc::DataChannel> &channe
 }
 
 void HostSession::textArrived(const QString &text) {
-    if (text == QLatin1String("request-keyframe") && m_source && m_started)
+    if (text == QLatin1String("request-keyframe") && m_source && m_started) {
         m_source->requestKeyframe();
+        return;
+    }
+    const QJsonObject message = QJsonDocument::fromJson(text.toUtf8()).object();
+    if (message.value("type").toString() == QLatin1String("screen") && !m_screen.isEmpty() && !m_ended)
+        emit screenWanted(ScreenSpec::fromJson(message));
+}
+
+void HostSession::screenApplied(const ScreenSpec &spec, const QString &error) {
+    QJsonObject message = spec.toJson();
+    message["type"] = "screen";
+    if (!error.isEmpty())
+        message["error"] = error;
+    sendText(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
 }
 
 void HostSession::sendText(const QString &text) {

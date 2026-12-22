@@ -9,12 +9,12 @@ void HostModel::setHosts(const QList<HostEntry> &hosts) {
     m_rows.clear();
     for (int h = 0; h < m_hosts.size(); ++h) {
         const HostEntry &host = m_hosts[h];
-        if (!host.displays.isEmpty()) {
-            for (int d = 0; d < host.displays.size(); ++d)
-                m_rows.append({h, d});
-        } else if (host.manual) {
+        if (host.screens)
+            m_rows.append({h, -1, true});
+        for (int d = 0; d < host.displays.size(); ++d)
+            m_rows.append({h, d});
+        if (!host.screens && host.displays.isEmpty() && host.manual)
             m_rows.append({h, -1});
-        }
     }
     endResetModel();
     if (count() != before)
@@ -50,6 +50,8 @@ QVariant HostModel::data(const QModelIndex &index, int role) const {
     case HostUrlRole: return host.url.toString();
     case DisplayIdRole: return display.value("id").toString();
     case DisplayNameRole: {
+        if (row.made)
+            return tr("A screen of its own");
         const QString name = display.value("name").toString();
         return name.isEmpty() ? display.value("id").toString() : name;
     }
@@ -57,10 +59,11 @@ QVariant HostModel::data(const QModelIndex &index, int role) const {
     case PixelHeightRole: return display.value("pixelHeight").toInt(display.value("height").toInt());
     case RefreshRateRole: return qRound(display.value("refreshRate").toDouble());
     case PrimaryRole: return display.value("primary").toBool();
-    case ReachableRole: return row.display >= 0;
+    case ReachableRole: return row.made || row.display >= 0;
     case PendingRole: return host.pending;
     case ErrorRole: return host.error;
     case ManualRole: return host.manual;
+    case MadeScreenRole: return row.made;
     }
     return {};
 }
@@ -71,5 +74,6 @@ QHash<int, QByteArray> HostModel::roleNames() const {
         {DisplayNameRole, "displayName"}, {PixelWidthRole, "pixelWidth"},   {PixelHeightRole, "pixelHeight"},
         {RefreshRateRole, "refreshRate"}, {PrimaryRole, "primary"},         {ReachableRole, "reachable"},
         {PendingRole, "pending"},         {ErrorRole, "error"},             {ManualRole, "manual"},
+        {MadeScreenRole, "madeScreen"},
     };
 }

@@ -73,6 +73,9 @@ public:
     static int64_t defaultBitrate(VideoCodec codec, QSize size, int fps);
     // "H265" and "H264", for each one VA-API encodes on this render node.
     static QStringList hardwareCodecs(const QString &renderNode);
+    // The largest picture VA-API encodes in codec on this render node, as
+    // its driver says; empty when it doesn't say.
+    static QSize hardwareLimit(const QString &renderNode, VideoCodec codec);
     // The first render node, like /dev/dri/renderD128, or empty.
     static QString defaultRenderNode();
 

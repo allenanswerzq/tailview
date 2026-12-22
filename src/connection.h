@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "rtcsession.h"
+#include "screenspec.h"
 
 class QNetworkAccessManager;
 class VideoDecoder;
@@ -25,7 +26,10 @@ public:
     Q_ENUM(State)
 
     struct Options {
+        // A display of the host's, or, when screen is valid, a screen the
+        // host makes for this viewer in that shape.
         QString display;
+        ScreenSpec screen;
         CodecChoice codec = CodecChoice::Auto;
         bool hostHasH265 = true;
         int fps = 60;
@@ -45,6 +49,9 @@ public:
 
     bool sendInput(const QByteArray &message);
     bool sendHover(const QByteArray &message);
+    // The viewer's window changed: the screen made for it follows. One
+    // change goes at a time, and the latest one after it.
+    void fitScreen(const ScreenSpec &screen);
 
 signals:
     void stateChanged();
@@ -60,6 +67,7 @@ private:
     void retire(bool tellHost);
     void setState(State state);
     void hostMessage(const QByteArray &data, bool text);
+    void sendScreen();
 
     QNetworkAccessManager *m_network;
     QPointer<VideoDecoder> m_decoder;
@@ -73,6 +81,9 @@ private:
     int m_generation = 0;
     int m_watchdogStrikes = 0;
     bool m_hasPicture = false;
+    // The screen last asked for, and whether the host has yet to answer.
+    ScreenSpec m_screenAsked;
+    bool m_screenPending = false;
     QTimer m_watchdog;
     QTimer m_dropped;
     QTimer m_retry;

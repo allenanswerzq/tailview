@@ -88,14 +88,21 @@ int runProbe(const QStringList &arguments) {
     const QCommandLineOption maxOption("max", "The largest picture to ask for, like 1920x1080.", "WxH");
     const QCommandLineOption typeOption("type", "Types this text on the host, as a US keyboard would.", "text");
     const QCommandLineOption pointOption("point", "Moves the host's pointer here, fractions like 0.5,0.5.", "x,y");
-    parser.addOptions({displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption});
+    const QCommandLineOption screenOption("screen", "Watches a screen the host makes, this many pixels, like 2560x1600.",
+                                          "WxH");
+    const QCommandLineOption scaleOption("scale", "The made screen's scale.", "scale", "1");
+    const QCommandLineOption rateOption("rate", "The made screen's refresh rate, in Hz.", "hz");
+    const QCommandLineOption resizeOption("resize", "Halfway through, asks the made screen to take this size.", "WxH");
+    parser.addOptions({displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption,
+                       screenOption, scaleOption, rateOption, resizeOption});
     parser.addHelpOption();
     parser.process(arguments);
 
     const QStringList positional = parser.positionalArguments();
     const QUrl host = QUrl::fromUserInput(positional.value(1));
     if (positional.size() != 2 || !host.isValid() || host.host().isEmpty()) {
-        printLine("usage: tailview probe <url> [--display ID] [--seconds N] [--codec auto|h264|h265] [--png FILE] [--type TEXT] [--point X,Y]",
+        printLine("usage: tailview probe <url> [--display ID | --screen WxH [--scale S] [--rate HZ] [--resize WxH]] "
+                  "[--seconds N] [--codec auto|h264|h265] [--png FILE] [--type TEXT] [--point X,Y]",
                   stderr);
         return 2;
     }
@@ -110,10 +117,31 @@ int runProbe(const QStringList &arguments) {
         printLine("tailview: --codec is auto, h264 or h265", stderr);
         return 2;
     }
+    const auto sizeOf = [&](const QCommandLineOption &option) {
+        const QStringList parts = parser.value(option).split('x');
+        return QSize(parts.value(0).toInt(), parts.value(1).toInt());
+    };
     QSize maxSize;
-    if (parser.isSet(maxOption)) {
-        const QStringList parts = parser.value(maxOption).split('x');
-        maxSize = QSize(parts.value(0).toInt(), parts.value(1).toInt());
+    if (parser.isSet(maxOption))
+        maxSize = sizeOf(maxOption);
+    ScreenSpec screen;
+    ScreenSpec resized;
+    if (parser.isSet(screenOption)) {
+        screen.pixels = sizeOf(screenOption);
+        screen.scale = parser.value(scaleOption).toDouble();
+        screen.refreshRate = parser.value(rateOption).toDouble();
+        if (!screen.isValid()) {
+            printLine("tailview: --screen is a size like 2560x1600, and --scale a number above 0", stderr);
+            return 2;
+        }
+        if (parser.isSet(resizeOption)) {
+            resized = screen;
+            resized.pixels = sizeOf(resizeOption);
+            if (!resized.isValid()) {
+                printLine("tailview: --resize is a size like 1280x800", stderr);
+                return 2;
+            }
+        }
     }
 
     QList<QByteArray> input;
@@ -154,6 +182,8 @@ int runProbe(const QStringList &arguments) {
     int sent = 0;
 
     QJsonObject result{{"host", host.toString()}};
+    // Each picture size in turn, as a made screen changes.
+    QJsonArray sizes;
     qint64 firstPictureMs = -1;
     VideoDecoder::Stats decodedAtStart;
     VideoReceiver::Stats receivedAtStart;
@@ -194,6 +224,7 @@ int runProbe(const QStringList &arguments) {
         }
         if (!input.isEmpty())
             result["inputSent"] = QString("%1/%2").arg(sent).arg(input.size());
+        result["sizes"] = sizes;
         if (!error.isEmpty())
             result["error"] = error;
         const QString png = parser.value(pngOption);
@@ -230,7 +261,10 @@ int runProbe(const QStringList &arguments) {
         hostListens = true;
         startTyping();
     });
-    QObject::connect(&decoder, &VideoDecoder::picture, qApp, [&](const QSize &) {
+    QObject::connect(&decoder, &VideoDecoder::picture, qApp, [&](const QSize &size) {
+        const QString shown = QString("%1x%2").arg(size.width()).arg(size.height());
+        if (!done && (sizes.isEmpty() || sizes.last().toString() != shown))
+            sizes.append(shown);
         if (firstPictureMs >= 0 || done)
             return;
         firstPictureMs = clock.elapsed();
@@ -240,9 +274,27 @@ int runProbe(const QStringList &arguments) {
         giveUp.stop();
         watch.start(seconds * 1000);
         startTyping();
+        if (resized.isValid())
+            QTimer::singleShot(seconds * 500, qApp, [&] { connection.fitScreen(resized); });
     });
 
     const auto start = [&](const QJsonObject &status) {
+        Connection::Options options;
+        options.codec = codec;
+        options.hostHasH265 = status.value("codecs").toArray().contains(QJsonValue("H265"));
+        if (screen.isValid()) {
+            if (!status.value("screens").toBool()) {
+                finish("The host doesn't make screens for viewers.");
+                return;
+            }
+            result["display"] = "made";
+            options.screen = screen;
+            if (screen.refreshRate >= 1)
+                options.fps = qRound(screen.refreshRate);
+            giveUp.start(25000);
+            connection.start(host, options);
+            return;
+        }
         const QJsonArray displays = status.value("displays").toArray();
         QJsonObject chosen;
         for (const QJsonValue &value : displays) {
@@ -257,10 +309,7 @@ int runProbe(const QStringList &arguments) {
             return;
         }
         result["display"] = chosen.value("id").toString();
-        Connection::Options options;
         options.display = chosen.value("id").toString();
-        options.codec = codec;
-        options.hostHasH265 = status.value("codecs").toArray().contains(QJsonValue("H265"));
         options.maxSize = maxSize;
         giveUp.start(25000);
         connection.start(host, options);

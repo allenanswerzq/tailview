@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview LANGUAGES C CXX)
+project(tailview VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,9 +18,10 @@ find_package(PkgConfig REQUIRED)
 # can't give. libavfilter converts and scales a captured screen on the GPU.
 pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libavfilter libswscale)
 
-# The host side: screens captured into GPU buffers (gbm, libdrm), and keys
-# typed through the desktop's own keymap (xkbcommon).
-pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon)
+# The host side: screens captured into GPU buffers (gbm, libdrm), keys typed
+# through the desktop's own keymap (xkbcommon), and the largest picture the
+# GPU's encoder takes, as its VA-API driver says (libva).
+pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon libva)
 
 # Wayland protocols. The viewer asks Hyprland to pass Super chords on to the
 # remote desktop (keyboard-shortcuts-inhibit); the host copies its screens
@@ -70,6 +71,7 @@ target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
   Qt6::Multimedia PkgConfig::LIBAV PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic)
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+target_compile_definitions(tailview_core PUBLIC TAILVIEW_VERSION="${PROJECT_VERSION}")
 
 add_executable(tailview src/main.cpp src/resources.qrc)
 target_link_libraries(tailview PRIVATE tailview_core)

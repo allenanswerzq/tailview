@@ -28,19 +28,36 @@ ApplicationWindow {
     readonly property bool listKeys: !watching && !help.opened && !adding.opened
     property bool showStats: false
 
+    // Where the picture goes: this window's pixels at its own scale, and the
+    // refresh rate and pixels of the screen it is on. A screen the host
+    // makes for it takes that shape.
+    function viewer() {
+        const ratio = win.devicePixelRatio
+        return {
+            width: Math.round(win.width * ratio),
+            height: Math.round(win.height * ratio),
+            scale: ratio,
+            refreshRate: Screen.refreshRate,
+            screenWidth: Math.round(Screen.width * ratio),
+            screenHeight: Math.round(Screen.height * ratio)
+        }
+    }
+    readonly property string viewerShape: [Math.round(width * devicePixelRatio), Math.round(height * devicePixelRatio),
+                                           devicePixelRatio, Screen.refreshRate].join(" ")
+    // A screen made for this window follows it as it changes.
+    onViewerShapeChanged: if (watching && backend.madeScreen) backend.fitScreen(viewer())
+
     function connectCurrent() {
         if (list.currentIndex < 0)
             return
-        // As many pixels as this screen has, and no more: a bigger picture
-        // costs bandwidth and decoding for detail that can't be shown.
-        backend.connectTo(list.currentIndex, Screen.width * Screen.devicePixelRatio,
-                          Screen.height * Screen.devicePixelRatio)
+        backend.connectTo(list.currentIndex, viewer())
     }
 
-    // The window takes the picture's shape when it floats (WindowFit).
+    // The window takes the picture's shape when it floats (WindowFit); a
+    // screen made for the window has its shape already.
     function fitToPicture() {
         const video = videoLoader.item
-        if (!streaming || !video || video.sourceRect.width <= 0 || video.sourceRect.height <= 0)
+        if (!streaming || backend.madeScreen || !video || video.sourceRect.width <= 0 || video.sourceRect.height <= 0)
             return
         windowFit.fit(win, Qt.size(video.sourceRect.width, video.sourceRect.height))
     }
@@ -203,6 +220,7 @@ ApplicationWindow {
                         required property bool pending
                         required property string error
                         required property bool manual
+                        required property bool madeScreen
 
                         width: ListView.view.width
                         height: 60
@@ -232,7 +250,8 @@ ApplicationWindow {
                             }
                             Label {
                                 Layout.fillWidth: true
-                                text: row.reachable
+                                text: row.madeScreen ? qsTr("Sized to this window, and resized with it")
+                                      : row.reachable
                                       ? (row.displayName !== row.displayId ? row.displayId + " · " : "")
                                         + qsTr("%1 × %2 at %3 Hz").arg(row.pixelWidth).arg(row.pixelHeight).arg(row.refreshRate)
                                       : row.error
@@ -289,9 +308,30 @@ ApplicationWindow {
             objectName: "videoLoader"
             anchors.fill: parent
             active: false
-            sourceComponent: VideoOutput {
-                fillMode: VideoOutput.PreserveAspectFit
-                onSourceRectChanged: win.fitToPicture()
+            sourceComponent: Item {
+                readonly property alias videoSink: video.videoSink
+                readonly property rect sourceRect: video.sourceRect
+                // Where the picture is, in the window.
+                readonly property rect contentRect: Qt.rect(video.x + video.contentRect.x, video.y + video.contentRect.y,
+                                                            video.contentRect.width, video.contentRect.height)
+
+                VideoOutput {
+                    id: video
+                    readonly property real ratio: win.devicePixelRatio
+                    // A screen made for this window comes pixel for pixel. A
+                    // compositor makes screens in steps, so it may fall a few
+                    // pixels short of the window; it is larger only for the
+                    // moment it takes to follow a window made smaller.
+                    readonly property bool exact: backend.madeScreen && sourceRect.width > 0
+                                                  && sourceRect.width <= Math.ceil(parent.width * ratio)
+                                                  && sourceRect.height <= Math.ceil(parent.height * ratio)
+                    width: exact ? sourceRect.width / ratio : parent.width
+                    height: exact ? sourceRect.height / ratio : parent.height
+                    x: Math.round((parent.width - width) / 2 * ratio) / ratio
+                    y: Math.round((parent.height - height) / 2 * ratio) / ratio
+                    fillMode: VideoOutput.PreserveAspectFit
+                    onSourceRectChanged: win.fitToPicture()
+                }
             }
             onLoaded: backend.setVideoSink(item.videoSink)
         }

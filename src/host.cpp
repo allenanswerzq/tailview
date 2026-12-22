@@ -4,6 +4,10 @@
 #include <QCoreApplication>
 #include <QHostAddress>
 #include <QSocketNotifier>
+#include <QTimer>
+
+#include <algorithm>
+#include <memory>
 
 #include <csignal>
 #include <cstdio>
@@ -13,8 +17,10 @@
 
 #include "desktop.h"
 #include "hostserver.h"
+#include "hyprland.h"
 #include "screencapture.h"
 #include "videoencoder.h"
+#include "virtualscreens.h"
 
 namespace {
 
@@ -25,8 +31,46 @@ void stopSignal(int) {
     [[maybe_unused]] const ssize_t put = write(stopPipe[1], &byte, 1);
 }
 
+// Hyprland answers in milliseconds, and shows a new screen in a frame or two.
+constexpr int kHyprlandLimitMs = 5000;
+constexpr int kShowLimitMs = 5000;
+
 void say(const QString &line) {
     std::fprintf(stderr, "%s\n", qPrintable(line));
+}
+
+// done once the desktop lists output at this size, or with why not once it
+// has had long enough. A viewer's keyboard and pointer need it listed.
+void whenShown(Desktop &desktop, const QString &output, QSize pixels, std::function<void(const QString &error)> done) {
+    const auto shown = [&desktop, output, pixels] {
+        const QList<DisplayInfo> displays = desktop.displays();
+        return std::any_of(displays.begin(), displays.end(), [&](const DisplayInfo &display) {
+            return display.id == output && QSize(display.pixelWidth, display.pixelHeight) == pixels;
+        });
+    };
+    if (shown()) {
+        done({});
+        return;
+    }
+    auto *watch = new QObject(&desktop);
+    auto once = std::make_shared<std::function<void(const QString &)>>([watch, done](const QString &error) {
+        watch->deleteLater();
+        done(error);
+    });
+    const auto finish = [once](const QString &error) {
+        if (!*once)
+            return;
+        const auto call = std::move(*once);
+        *once = nullptr;
+        call(error);
+    };
+    QObject::connect(&desktop, &Desktop::displaysChanged, watch, [shown, finish] {
+        if (shown())
+            finish({});
+    });
+    QTimer::singleShot(kShowLimitMs, watch, [finish, output] {
+        finish(QStringLiteral("The desktop never showed %1.").arg(output));
+    });
 }
 
 } // namespace
@@ -82,18 +126,63 @@ int runHost(const QStringList &arguments) {
     options.name = parser.value(nameOption);
     options.allowLocal = parser.isSet(localOption);
 
+    // Screens of the viewers' own, where Hyprland can make them.
+    Hyprland hyprland;
+    VirtualScreens screens(&hyprland);
+    bool makesScreens = false;
+    if (hyprland.isAvailable()) {
+        QString why = QStringLiteral("Hyprland didn't answer.");
+        screens.start([&](const QString &error) {
+            makesScreens = error.isEmpty();
+            why = error;
+        });
+        hyprland.waitForIdle(kHyprlandLimitMs);
+        if (!makesScreens)
+            say(QStringLiteral("Can't make screens for viewers: %1").arg(why));
+    }
+
     HostServer::Hooks hooks;
-    hooks.displays = [&desktop] { return desktop.displays(); };
+    // A screen made for one viewer is that viewer's alone.
+    hooks.displays = [&desktop] {
+        QList<DisplayInfo> displays = desktop.displays();
+        displays.removeIf([](const DisplayInfo &display) { return VirtualScreens::isMade(display.id); });
+        return displays;
+    };
     hooks.codecs = codecs;
+    for (const QString &codec : codecs) {
+        const QSize limit =
+            VideoEncoder::hardwareLimit(renderNode, codec == QLatin1String("H265") ? VideoCodec::H265 : VideoCodec::H264);
+        if (!limit.isEmpty())
+            hooks.limits.insert(codec, limit);
+    }
+    if (makesScreens) {
+        hooks.makeScreen = [&desktop, &screens](const ScreenSpec &spec, HostServer::Hooks::ScreenMade done) {
+            screens.create(spec, [&desktop, spec, done](const QString &output, const QString &error) {
+                if (!error.isEmpty())
+                    return done({}, error);
+                whenShown(desktop, output, spec.pixels, [output, done](const QString &error) { done(output, error); });
+            });
+        };
+        hooks.resizeScreen = [&desktop, &screens](const QString &display, const ScreenSpec &spec,
+                                                  HostServer::Hooks::ScreenResized done) {
+            screens.resize(display, spec, [&desktop, display, spec, done](const QString &error) {
+                if (!error.isEmpty())
+                    return done(error);
+                whenShown(desktop, display, spec.pixels, done);
+            });
+        };
+        hooks.removeScreen = [&screens](const QString &display) { screens.remove(display); };
+    }
     hooks.source = [renderNode](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
         return std::make_unique<ScreenSource>(request, renderNode);
     };
     hooks.input = [&desktop](const QString &display) { return desktop.createInput(display); };
 
-    // Declared after the desktop, so every session's keyboard goes first.
-    HostServer server(options, hooks);
-    QObject::connect(&server, &HostServer::note, &say);
-    if (!server.listen(&error)) {
+    // Made after the desktop and the screens, so every session's keyboard
+    // goes first, and the screens are taken away once no one watches them.
+    auto server = std::make_unique<HostServer>(options, hooks);
+    QObject::connect(server.get(), &HostServer::note, &say);
+    if (!server->listen(&error)) {
         say(error);
         return 1;
     }
@@ -116,9 +205,14 @@ int runHost(const QStringList &arguments) {
     QStringList shown;
     for (const DisplayInfo &display : desktop.displays())
         shown.append(QStringLiteral("%1 %2×%3").arg(display.id).arg(display.pixelWidth).arg(display.pixelHeight));
-    say(QStringLiteral("Sharing %1 on port %2 as %3, in %4 from %5.")
+    say(QStringLiteral("Sharing %1%2 on port %3 as %4, in %5 from %6.")
             .arg(shown.isEmpty() ? QStringLiteral("no screen yet") : shown.join(QStringLiteral(", ")))
-            .arg(server.port())
-            .arg(server.name(), codecs.join(QStringLiteral(" and ")), renderNode));
-    return QCoreApplication::exec();
+            .arg(makesScreens ? QStringLiteral(" and screens made for each viewer") : QString())
+            .arg(server->port())
+            .arg(server->name(), codecs.join(QStringLiteral(" and ")), renderNode));
+    const int status = QCoreApplication::exec();
+    server.reset();
+    screens.removeAll();
+    hyprland.waitForIdle(kHyprlandLimitMs);
+    return status;
 }

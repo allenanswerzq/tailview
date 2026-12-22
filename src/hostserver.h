@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <QStringList>
 #include <QTcpServer>
@@ -19,9 +20,11 @@
 #include <memory>
 
 #include "hostparts.h"
+#include "screenspec.h"
 
 class HostSession;
 class QTcpSocket;
+class QTimer;
 
 class TailnetGuard : public QObject {
     Q_OBJECT
@@ -78,8 +81,18 @@ public:
     struct Hooks {
         std::function<QList<DisplayInfo>()> displays;
         QStringList codecs;
+        // The largest picture each codec's encoder takes, where it says.
+        QMap<QString, QSize> limits;
         std::function<std::unique_ptr<VideoSource>(const StreamRequest &request)> source;
         std::function<std::unique_ptr<InputSink>(const QString &display)> input;
+        // A screen of a viewer's own, where the desktop can make one: done
+        // gets its display once it is there, or why not. Each done runs on
+        // this thread, later or at once.
+        using ScreenMade = std::function<void(const QString &display, const QString &error)>;
+        using ScreenResized = std::function<void(const QString &error)>;
+        std::function<void(const ScreenSpec &spec, ScreenMade done)> makeScreen;
+        std::function<void(const QString &display, const ScreenSpec &spec, ScreenResized done)> resizeScreen;
+        std::function<void(const QString &display)> removeScreen;
     };
 
     HostServer(const Options &options, Hooks hooks, QObject *parent = nullptr);
@@ -89,6 +102,7 @@ public:
     quint16 port() const;
     QString name() const { return m_options.name; }
     int sessionCount() const { return int(m_sessions.size()); }
+    bool canMakeScreens() const { return m_hooks.makeScreen && m_hooks.resizeScreen && m_hooks.removeScreen; }
 
 signals:
     void sessionsChanged(int count);
@@ -106,6 +120,15 @@ private:
     void route(QTcpSocket *socket, const Request &request);
     void status(QTcpSocket *socket);
     void offer(QTcpSocket *socket, const QByteArray &body);
+    // The offer's session, on display; screen is the made screen it owns, if any.
+    void startSession(QTcpSocket *socket, const QJsonObject &offer, const StreamRequest &request,
+                      const QString &codec, const QString &screen, const ScreenSpec &spec);
+    void resizeScreen(HostSession *session, const ScreenSpec &wanted);
+    // A screen whose viewer dropped out without a goodbye waits a while for
+    // it to come back; unpark takes it back, or empty when there's none.
+    void park(HostSession *session, const QString &screen);
+    QString unpark(const QString &clientId);
+    QSize limit(VideoCodec codec) const;
     void respond(QTcpSocket *socket, int code, const QJsonObject &body);
     void respondError(QTcpSocket *socket, int code, const QString &message);
     void removeSession(HostSession *session);
@@ -115,4 +138,15 @@ private:
     QTcpServer m_server;
     TailnetGuard *m_guard = nullptr;
     QList<HostSession *> m_sessions;
+    // The latest offer from each viewer, so one overtaken while its screen
+    // was being made gives the screen back.
+    QHash<QString, int> m_offers;
+    // By viewer, with the session that had it: a goodbye for that session
+    // can overtake its end, and takes the screen away all the same.
+    struct Parked {
+        QString screen;
+        QString session;
+        QTimer *limit = nullptr;
+    };
+    QHash<QString, Parked> m_parked;
 };

@@ -29,7 +29,7 @@ int main(int argc, char *argv[]) {
     if (!std::strcmp(command, "host")) {
         QCoreApplication app(argc, argv);
         app.setApplicationName("tailview");
-        app.setApplicationVersion("0.1.0");
+        app.setApplicationVersion(TAILVIEW_VERSION);
         QStringList arguments = app.arguments();
         arguments.removeAt(1);
         return runHost(arguments);
@@ -42,7 +42,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("tailview");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion(TAILVIEW_VERSION);
 
     if (probe)
         return runProbe(app.arguments());

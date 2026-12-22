@@ -38,6 +38,8 @@ A host needs a wlroots desktop such as Hyprland, which lets programs copy the sc
 
 Open Tailview from the app launcher (Super + Space). It asks `tailscale status` which of your computers are online and lists each one sharing its screen, with its displays, the main one first. Pick a display and press Return.
 
+A host on Hyprland lists "A screen of its own" first. Watching it, the host makes a screen just for this window: as many pixels as the window has, at this computer's scale and refresh rate, so the picture is pixel for pixel with no black bars, and text comes out the size it is here. Full screen, the remote desktop takes the exact shape of this one. Resize the window and the screen follows, and the remote desktop lays itself out again. While someone watches it, the host's own monitors mirror it, so whoever sits there sees the same thing; they get their settings, their workspace, and the pointer back when the viewer leaves. A second viewer gets a screen of their own, which nothing mirrors. A host without a monitor works the same way, which is how to use a headless computer at the viewer's size.
+
 Add a host the tailnet list doesn't show, such as one on another port, with A: its name or address on your tailnet, like `studio` or `http://studio:7460`. Hosts added by hand are kept in `~/.config/tailview/hosts.conf`.
 
 | Key | Does |
@@ -74,6 +76,8 @@ On the host, the screen goes from the compositor to the network without the CPU 
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
 - Keys arrive as physical key codes and are typed through a virtual keyboard that carries the desktop's own keymap, so the host's layout decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
 
+A screen of the viewer's own is a headless output Hyprland makes on the host's request socket, `TAILVIEW-1` and up, with a monitor rule set first so it starts at the viewer's size, scale, and refresh rate. Its size is the nearest Hyprland can make, no larger than the window: a whole number of logical pixels at a scale in 120ths, and even pixels for the encoder, within the largest picture the GPU's encoder says it takes. The host's own monitors are the ones the kernel lists as connectors; their settings are saved inside Hyprland while they mirror the screen, so a host that dies still leaves them to the next one to give back. A viewer that drops out and reconnects finds its screen, and the windows on it, for as long as the host waits for a dropped viewer.
+
 On the viewer, Tailview's own RTP receiver puts the stream back together, asks for lost packets again, and asks for a keyframe after a loss it can't repair rather than showing a smeared picture. libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one, and hands it to a Qt Quick `VideoOutput`. Pointer moves go on a fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel.
 
 Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
@@ -88,13 +92,14 @@ On a MacBook with Intel Iris Plus graphics, the first picture shows 300 to 550 m
 tailview probe http://studio:7450 --seconds 5
 tailview probe http://studio:7450 --codec h264 --max 1920x1080 --png /tmp/frame.png
 tailview probe http://studio:7450 --point 0.5,0.5 --type 'hello from tailview'
+tailview probe http://studio:7450 --screen 1600x1000 --scale 1.25 --resize 1280x800
 ```
 
 `tailview probe --help` lists its options.
 
 ## Build
 
-On Arch, with `qt6-base qt6-declarative qt6-multimedia qt6-wayland qt6-svg ffmpeg libdrm mesa libxkbcommon wayland wayland-protocols openssl cmake git` installed:
+On Arch, with `qt6-base qt6-declarative qt6-multimedia qt6-wayland qt6-svg ffmpeg libva libdrm mesa libxkbcommon wayland wayland-protocols openssl cmake git` installed:
 
 ```sh
 bin/build
@@ -109,6 +114,7 @@ The last line puts Tailview in the app launcher for your user.
 - No sound, clipboard, or file transfer.
 - The viewer is this app only; there is no browser or phone viewer.
 - Linux only. Sharing also needs a wlroots desktop such as Hyprland and a VA-API encoder, so a GNOME or KDE computer can watch but can't share.
+- A screen of the viewer's own needs Hyprland; other wlroots desktops share their real displays only. Hyprland before 0.57 is spoken to with keywords, which hasn't been tried.
 - The pointer is part of the picture, so it moves at the picture's pace, one round trip behind your hand.
 
 ## License

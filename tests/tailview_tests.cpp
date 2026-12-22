@@ -1,9 +1,11 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -28,16 +30,19 @@
 #include "connection.h"
 #include "hostserver.h"
 #include "hostsession.h"
+#include "hyprland.h"
 #include "protocol.h"
 #include "remoteinput.h"
 #include "rtcsession.h"
 #include "rtp.h"
+#include "screenspec.h"
 #include "transportfeedback.h"
 #include "videodecoder.h"
 #include "videoencoder.h"
 #include "videoreceiver.h"
 #include "theme.h"
 #include "translator.h"
+#include "virtualscreens.h"
 #include "windowfit.h"
 
 namespace {
@@ -211,7 +216,10 @@ QByteArray bytes(const std::vector<uint8_t> &data) {
 // thirty times a second, encoded by x264 or x265 as the GPU would.
 class PatternSource : public VideoSource {
 public:
-    explicit PatternSource(const StreamRequest &request) : m_request(request) {}
+    // fail, when given, is how a test makes the screen go away under the
+    // session.
+    explicit PatternSource(const StreamRequest &request, std::function<void(const QString &)> *fail = nullptr)
+        : m_request(request), m_fail(fail) {}
     ~PatternSource() override { stop(); }
 
     bool start(Sink sink, QString *error) override {
@@ -221,6 +229,8 @@ public:
         if (!m_encoder.openSoftware(settings, QSize(320, 240), error))
             return false;
         m_sink = std::move(sink);
+        if (m_fail)
+            *m_fail = m_sink.failed;
         m_thread = std::thread([this] { run(); });
         return true;
     }
@@ -247,6 +257,7 @@ private:
     }
 
     StreamRequest m_request;
+    std::function<void(const QString &)> *m_fail;
     VideoEncoder m_encoder;
     Sink m_sink;
     std::thread m_thread;
@@ -285,6 +296,100 @@ HostServer::Hooks testHooks(const std::shared_ptr<Received> &received) {
         return std::make_unique<RecordingInput>(received);
     };
     return hooks;
+}
+
+// What the tests' host did with the screens it made for viewers, which are
+// all named TAILVIEW-1 here.
+struct MadeScreens {
+    QList<ScreenSpec> made;
+    QList<ScreenSpec> resized;
+    QStringList removed;
+    // The display each session watched.
+    QStringList watched;
+    std::function<void(const QString &why)> fail;
+};
+HostServer::Hooks screenHooks(const std::shared_ptr<Received> &received, const std::shared_ptr<MadeScreens> &screens) {
+    HostServer::Hooks hooks = testHooks(received);
+    hooks.limits = {{"H264", QSize(4096, 4096)}, {"H265", QSize(8192, 8192)}};
+    hooks.source = [screens](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
+        screens->watched << request.display;
+        return std::make_unique<PatternSource>(request, &screens->fail);
+    };
+    hooks.makeScreen = [screens](const ScreenSpec &spec, HostServer::Hooks::ScreenMade done) {
+        screens->made << spec;
+        QTimer::singleShot(0, [done] { done("TAILVIEW-1", {}); });
+    };
+    hooks.resizeScreen = [screens](const QString &, const ScreenSpec &spec, HostServer::Hooks::ScreenResized done) {
+        screens->resized << spec;
+        QTimer::singleShot(0, [done] { done({}); });
+    };
+    hooks.removeScreen = [screens](const QString &display) { screens->removed << display; };
+    return hooks;
+}
+
+// A Hyprland in folder that answers each request on its socket as answer
+// says ("ok" unless it says otherwise), notes them all, and tells what
+// happens to whoever listens on its other socket.
+class FakeHyprland : public QObject {
+public:
+    explicit FakeHyprland(const QString &folder) {
+        m_requests.listen(folder + "/.socket.sock");
+        m_events.listen(folder + "/.socket2.sock");
+        connect(&m_requests, &QLocalServer::newConnection, this, [this] {
+            while (QLocalSocket *socket = m_requests.nextPendingConnection()) {
+                connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                const auto read = [this, socket] {
+                    const QByteArray request = socket->readAll();
+                    if (request.isEmpty())
+                        return;
+                    requests << request;
+                    socket->write(answer ? answer(request) : QByteArray("ok"));
+                    socket->flush();
+                    socket->disconnectFromServer();
+                };
+                connect(socket, &QLocalSocket::readyRead, socket, read);
+                if (socket->bytesAvailable())
+                    read();
+            }
+        });
+        connect(&m_events, &QLocalServer::newConnection, this, [this] {
+            while (QLocalSocket *socket = m_events.nextPendingConnection())
+                m_listeners << socket;
+        });
+    }
+    bool isListening() const { return m_requests.isListening() && m_events.isListening(); }
+    int listeners() const { return int(m_listeners.size()); }
+    void tell(const QByteArray &event) {
+        for (QLocalSocket *socket : std::as_const(m_listeners)) {
+            if (socket) {
+                socket->write(event + '\n');
+                socket->flush();
+            }
+        }
+    }
+
+    QList<QByteArray> requests;
+    std::function<QByteArray(const QByteArray &request)> answer;
+
+private:
+    QLocalServer m_requests;
+    QLocalServer m_events;
+    QList<QPointer<QLocalSocket>> m_listeners;
+};
+
+// Monitors as Hyprland lists them, by name: a fake's state. A laptop's
+// panel, 1600 × 1000 in the layout; a screen made, 1280 × 800 right of it.
+QByteArray monitorsJson(const QStringList &names) {
+    QJsonArray monitors;
+    for (const QString &name : names) {
+        const bool made = VirtualScreens::isMade(name);
+        monitors.append(QJsonObject{{"name", name}, {"disabled", false}, {"mirrorOf", "none"},
+                                    {"width", made ? 1600 : 2560}, {"height", made ? 1000 : 1600},
+                                    {"refreshRate", 60.0}, {"x", made ? 1600 : 0}, {"y", 0},
+                                    {"scale", made ? 1.25 : 1.6}, {"transform", 0},
+                                    {"activeWorkspace", QJsonObject{{"id", 7}, {"name", "7"}}}});
+    }
+    return QJsonDocument(monitors).toJson(QJsonDocument::Compact);
 }
 
 HostServer::Options loopback(bool allowLocal) {
@@ -631,6 +736,244 @@ private slots:
         QVERIFY(received->releases >= 1);
     }
 
+    void aScreenIsMadeAsNearTheWindowAsItCanBe() {
+        const auto fitted = [](QSize pixels, double scale, QSize limit = {}) {
+            return ScreenSpec::fitted({pixels, scale, 60}, limit);
+        };
+        // Whole logical pixels at its scale, and even pixels, and never more
+        // than the window has.
+        QCOMPARE(fitted({2021, 1250}, 1.6).pixels, QSize(2016, 1248));
+        QCOMPARE(fitted({2021, 1250}, 1.6).logicalSize(), QSize(1260, 780));
+        QCOMPARE(fitted({1367, 769}, 1).pixels, QSize(1366, 768));
+        QCOMPARE(fitted({1920, 1080}, 1.25).pixels, QSize(1920, 1080));
+        QCOMPARE(fitted({1601, 1001}, 1.25).pixels, QSize(1600, 1000));
+        // A scale between Wayland's 120ths is taken to the nearest.
+        QCOMPARE(fitted({1920, 1080}, 1.2501).scale, 1.25);
+        // Too big for the encoder: the scale gives, so the layout stays.
+        const ScreenSpec big = fitted({5120, 2880}, 2, {4096, 4096});
+        QCOMPARE(big.pixels, QSize(4096, 2304));
+        QCOMPARE(big.scale, 1.6);
+        QCOMPARE(big.logicalSize(), QSize(2560, 1440));
+        QCOMPARE(big.refreshRate, 60.0);
+        QVERIFY(!fitted({0, 1080}, 1).isValid());
+        QVERIFY(!fitted({4, 4}, 1.25).isValid());
+        // Both sides speak of it in JSON.
+        QCOMPARE(ScreenSpec::fromJson(big.toJson()), big);
+        QVERIFY(!ScreenSpec::fromJson({{"width", 800}}).isValid());
+        QVERIFY(!ScreenSpec::fromJson({{"width", 800}, {"height", 600}, {"scale", -1}}).isValid());
+    }
+
+    void aScreenMadeForAViewerIsMirroredHere() {
+        QTemporaryDir hypr;
+        QTemporaryDir drm;
+        // eDP-1 is a connector of this computer's; FALLBACK isn't; and a host
+        // before this one left TAILVIEW-1 behind.
+        QVERIFY(write(drm.filePath("card1-eDP-1"), {}));
+        QStringList outputs{"eDP-1", "FALLBACK", "TAILVIEW-1"};
+        FakeHyprland fake(hypr.path());
+        QVERIFY(fake.isListening());
+        fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request == "j/monitors all" || request == "j/monitors")
+                return monitorsJson(outputs);
+            // A quarter of the way across the screen made, and down it.
+            if (request == "j/cursorpos")
+                return R"({"x":1920,"y":200})";
+            if (request.startsWith("output create headless "))
+                outputs << QString::fromUtf8(request.mid(qstrlen("output create headless ")));
+            if (request.startsWith("output remove "))
+                outputs.removeAll(QString::fromUtf8(request.mid(qstrlen("output remove "))));
+            return "ok";
+        };
+        Hyprland hyprland(hypr.path());
+        VirtualScreens screens(&hyprland, drm.path());
+        QString error = "not yet";
+        screens.start([&](const QString &why) { error = why; });
+        QTRY_COMPARE(error, QString());
+        QCOMPARE(outputs, (QStringList{"eDP-1", "FALLBACK"}));
+        QCOMPARE(fake.requests.size(), 4);
+        QCOMPARE(fake.requests.mid(0, 3),
+                 (QList<QByteArray>{"eval __tailview = __tailview", "j/monitors all", "output remove TAILVIEW-1"}));
+        // What a host before had mirrored gets its own settings back.
+        QVERIFY(fake.requests[3].startsWith("eval if __tailview then"));
+
+        // The first screen is made at its size, and this computer's own
+        // monitor mirrors it.
+        fake.requests.clear();
+        QString made;
+        screens.create({QSize(1600, 1000), 1.25, 60}, [&](const QString &output, const QString &why) {
+            made = output;
+            error = why;
+        });
+        QTRY_COMPARE(made, QString("TAILVIEW-1"));
+        QCOMPARE(error, QString());
+        QCOMPARE(fake.requests.size(), 6);
+        QCOMPARE(fake.requests[1], QByteArray("eval hl.monitor({ output = \"TAILVIEW-1\", mode = \"1600x1000@60.000\", "
+                                              "position = \"auto\", scale = 1.25 })"));
+        QCOMPARE(fake.requests[2], QByteArray("output create headless TAILVIEW-1"));
+        QVERIFY(fake.requests[3].contains("\"eDP-1\""));
+        QVERIFY(fake.requests[3].contains("mirror = \"TAILVIEW-1\""));
+        QVERIFY(!fake.requests[3].contains("FALLBACK"));
+        // It shows what the monitor did.
+        QCOMPARE(fake.requests.mid(4), (QList<QByteArray>{"eval hl.dispatch(hl.dsp.focus({ monitor = \"TAILVIEW-1\" }))",
+                                                          "eval hl.dispatch(hl.dsp.focus({ workspace = \"7\" }))"}));
+
+        // A second viewer's screen is its own, and nothing mirrors it.
+        fake.requests.clear();
+        screens.create({QSize(1280, 800), 1, 0}, [&](const QString &output, const QString &why) {
+            made = output;
+            error = why;
+        });
+        QTRY_COMPARE(made, QString("TAILVIEW-2"));
+        QCOMPARE(fake.requests,
+                 (QList<QByteArray>{"j/monitors all",
+                                    "eval hl.monitor({ output = \"TAILVIEW-2\", mode = \"1280x800\", position = \"auto\", "
+                                    "scale = 1 })",
+                                    "output create headless TAILVIEW-2"}));
+        QCOMPARE(screens.outputs(), (QStringList{"TAILVIEW-1", "TAILVIEW-2"}));
+
+        fake.requests.clear();
+        error = "not yet";
+        screens.resize("TAILVIEW-2", {QSize(1024, 768), 1, 0}, [&](const QString &why) { error = why; });
+        QTRY_COMPARE(error, QString());
+        QCOMPARE(fake.requests, (QList<QByteArray>{"eval hl.monitor({ output = \"TAILVIEW-2\", mode = \"1024x768\", "
+                                                   "position = \"auto\", scale = 1 })"}));
+
+        // A config reload forgets what was set while Hyprland ran: set again.
+        fake.requests.clear();
+        QTRY_COMPARE(fake.listeners(), 1);
+        fake.tell("configreloaded>>");
+        QTRY_COMPARE(fake.requests.size(), 3);
+        QVERIFY(fake.requests[0].contains("TAILVIEW-1") && fake.requests[0].contains("1600x1000@60.000"));
+        QVERIFY(fake.requests[1].contains("TAILVIEW-2") && fake.requests[1].contains("1024x768"));
+        QVERIFY(fake.requests[2].contains("mirror = \"TAILVIEW-1\""));
+
+        // The monitor gets its settings back once the screen it mirrors goes.
+        fake.requests.clear();
+        screens.remove("TAILVIEW-2");
+        QVERIFY(hyprland.waitForIdle(2000));
+        QCOMPARE(fake.requests, QList<QByteArray>{"output remove TAILVIEW-2"});
+        screens.removeAll();
+        QVERIFY(hyprland.waitForIdle(2000));
+        QCOMPARE(fake.requests.size(), 7);
+        QCOMPARE(fake.requests.mid(1, 3), (QList<QByteArray>{"j/monitors", "j/cursorpos", "output remove TAILVIEW-1"}));
+        QVERIFY(fake.requests[4].startsWith("eval if __tailview then"));
+        // Hyprland keeps a mirror a rule doesn't name.
+        QVERIFY(fake.requests[4].contains("rule.mirror = \"\""));
+        // The pointer stays where it was on the screen, now on the monitor,
+        // and the monitor shows the workspace the screen had in front.
+        QCOMPARE(fake.requests.mid(5), (QList<QByteArray>{"eval hl.dispatch(hl.dsp.cursor.move({ x = 400, y = 250 }))",
+                                                          "eval hl.dispatch(hl.dsp.focus({ workspace = \"7\" }))"}));
+        QCOMPARE(outputs, (QStringList{"eDP-1", "FALLBACK"}));
+        QVERIFY(screens.outputs().isEmpty());
+    }
+
+    void aHyprlandBeforeLuaTakesKeywords() {
+        QTemporaryDir hypr;
+        QTemporaryDir drm;
+        QVERIFY(write(drm.filePath("card0-eDP-1"), {}));
+        QStringList outputs{"eDP-1"};
+        FakeHyprland fake(hypr.path());
+        fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request.startsWith("eval"))
+                return "unknown request";
+            if (request == "j/monitors all")
+                return monitorsJson(outputs);
+            // The screen made shows a named workspace, the pointer in its middle.
+            if (request == "j/monitors")
+                return R"([{"name":"TAILVIEW-1","x":2560,"y":0,"width":1000,"height":1000,"scale":1,"transform":0,)"
+                       R"("activeWorkspace":{"id":-1337,"name":"notes"}}])";
+            if (request == "j/cursorpos")
+                return R"({"x":3060,"y":500})";
+            return "ok";
+        };
+        Hyprland hyprland(hypr.path());
+        VirtualScreens screens(&hyprland, drm.path());
+        QString error = "not yet";
+        screens.start([&](const QString &why) { error = why; });
+        QTRY_COMPARE(error, QString());
+        fake.requests.clear();
+        QString made;
+        screens.create({QSize(1600, 1000), 1.25, 60}, [&](const QString &output, const QString &) { made = output; });
+        QTRY_COMPARE(made, QString("TAILVIEW-1"));
+        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors all", "keyword monitor TAILVIEW-1,1600x1000@60.000,auto,1.25",
+                                                   "output create headless TAILVIEW-1",
+                                                   "keyword monitor eDP-1,2560x1600@60.000,0x0,1.6,transform,0,mirror,TAILVIEW-1",
+                                                   "dispatch focusmonitor TAILVIEW-1", "dispatch workspace 7"}));
+        fake.requests.clear();
+        screens.remove("TAILVIEW-1");
+        QVERIFY(hyprland.waitForIdle(2000));
+        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors", "j/cursorpos", "output remove TAILVIEW-1",
+                                                   "keyword monitor eDP-1,2560x1600@60.000,0x0,1.6,transform,0",
+                                                   "dispatch movecursor 800 500", "dispatch workspace name:notes"}));
+    }
+
+    void aHostThatMakesScreensListsOneFirst() {
+        auto received = std::make_shared<Received>();
+        auto screens = std::make_shared<MadeScreens>();
+        HostServer server(loopback(true), screenHooks(received, screens));
+        QVERIFY(server.listen(nullptr));
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("hosts.conf"), {});
+        QVERIFY(backend.addHost("127.0.0.1:" + QString::number(server.port())));
+        QTRY_COMPARE(backend.hosts()->count(), 3);
+        HostModel *model = backend.hosts();
+        QVERIFY(model->data(model->index(0), HostModel::MadeScreenRole).toBool());
+        QVERIFY(model->data(model->index(0), HostModel::ReachableRole).toBool());
+        QCOMPARE(model->data(model->index(0), HostModel::DisplayNameRole).toString(), QString("A screen of its own"));
+        QVERIFY(!model->data(model->index(1), HostModel::MadeScreenRole).toBool());
+        QCOMPARE(model->data(model->index(1), HostModel::DisplayIdRole).toString(), QString("TEST-1"));
+    }
+
+    void aViewerGetsAScreenOfItsOwn() {
+        auto received = std::make_shared<Received>();
+        auto screens = std::make_shared<MadeScreens>();
+        HostServer server(loopback(true), screenHooks(received, screens));
+        QVERIFY(server.listen(nullptr));
+        QVERIFY(server.canMakeScreens());
+
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        QSignalSpy ended(&connection, &Connection::ended);
+        Connection::Options options;
+        options.screen = {QSize(1601, 1001), 1.25, 60};
+        options.codec = CodecChoice::H264;
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        QVERIFY2(ended.isEmpty(), qPrintable(ended.value(0).value(0).toString()));
+        // As near the window as the host can make it.
+        QCOMPARE(screens->made, (QList<ScreenSpec>{{QSize(1600, 1000), 1.25, 60}}));
+        QCOMPARE(screens->watched, QStringList{"TAILVIEW-1"});
+
+        // The window changes, and the screen follows: one change at a time,
+        // and the latest once the host has done the one before.
+        connection.fitScreen({QSize(1281, 801), 1.25, 60});
+        connection.fitScreen({QSize(1100, 900), 1.25, 60});
+        connection.fitScreen({QSize(1024, 768), 1.25, 60});
+        QTRY_COMPARE(screens->resized.size(), 2);
+        QCOMPARE(screens->resized[0].pixels, QSize(1280, 800));
+        QCOMPARE(screens->resized[1].pixels, QSize(1020, 760));
+        QTest::qWait(200);
+        QCOMPARE(screens->resized.size(), 2);
+
+        // The screen goes away under the session: the viewer starts over,
+        // and finds its screen, at the window's size, still there.
+        screens->fail("display-configuration-changed");
+        QTRY_COMPARE_WITH_TIMEOUT(screens->watched.size(), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        QCOMPARE(screens->made.size(), 1);
+        QCOMPARE(screens->resized.size(), 3);
+        QCOMPARE(screens->resized[2].pixels, QSize(1020, 760));
+        QCOMPARE(screens->watched[1], QString("TAILVIEW-1"));
+        QVERIFY(screens->removed.isEmpty());
+        QCOMPARE(server.sessionCount(), 1);
+
+        // A goodbye takes it away at once.
+        connection.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
+        QCOMPARE(screens->removed, QStringList{"TAILVIEW-1"});
+    }
+
     void keysGoToTheHostButTheChordsStay() {
         RemoteInput input;
         QList<QByteArray> sent;
@@ -781,36 +1124,68 @@ private slots:
         QCOMPARE(WindowFit::fitted({960, 640}, {}, {2000, 1400}), QSize(960, 640));
     }
 
-    void onlyAFloatingWindowChangesShape() {
-        for (const bool floating : {true, false}) {
-            QTemporaryDir hypr;
-            const QString command = fakeHyprctl(hypr.path());
-            QVERIFY(write(hypr.filePath("response.json"),
-                          QString("[{\"pid\":1,\"floating\":true,\"fullscreen\":0},"
-                                  "{\"pid\":%1,\"floating\":%2,\"fullscreen\":0}]")
-                              .arg(QCoreApplication::applicationPid())
-                              .arg(floating ? "true" : "false")
-                              .toUtf8()));
-            QWindow window;
-            window.setMinimumSize({200, 150});
-            window.resize(480, 400);
-            window.show();
-            QVERIFY(QTest::qWaitForWindowExposed(&window));
+    void aWindowStaysWhereItWasAndOnItsMonitor() {
+        const QRect room(1920, 26, 1600, 974);
+        // Centered where it was.
+        QCOMPARE(WindowFit::placed({2020, 120, 480, 400}, {480, 270}, room), QPoint(2020, 185));
+        // Kept inside the free part of its monitor.
+        QCOMPARE(WindowFit::placed({3300, 900, 480, 400}, {480, 270}, room), QPoint(3040, 730));
+        QCOMPARE(WindowFit::placed({1900, 0, 480, 100}, {480, 270}, room), QPoint(1920, 26));
+    }
 
-            WindowFit fit(nullptr, command);
-            fit.fit(&window, {1920, 1080});
-            QTRY_COMPARE(lines(hypr.filePath("calls")), 1);
-            if (floating) {
-                QTRY_COMPARE(window.size(), QSize(480, 270));
-                // The limits are let go once the window has its shape.
-                QTRY_COMPARE(window.minimumSize(), QSize(200, 150));
-                QCOMPARE(window.size(), QSize(480, 270));
-            } else {
-                QTest::qWait(700);
-                QCOMPARE(window.size(), QSize(480, 400));
-                QCOMPARE(window.minimumSize(), QSize(200, 150));
-            }
-        }
+    void onlyAFloatingWindowChangesShape_data() {
+        QTest::addColumn<bool>("floating");
+        QTest::addColumn<int>("fullscreen");
+        QTest::addColumn<bool>("lua");
+        QTest::addColumn<QList<QByteArray>>("asked");
+        const QList<QByteArray> lua{
+            "j/clients", "j/monitors",
+            "eval hl.dispatch(hl.dsp.window.resize({ x = 480, y = 270, relative = false, window = \"address:0xabc\" })) "
+            "hl.dispatch(hl.dsp.window.move({ x = 2020, y = 185, relative = false, window = \"address:0xabc\" }))"};
+        QTest::newRow("floating") << true << 0 << true << lua;
+        QTest::newRow("tiled") << false << 0 << true << QList<QByteArray>{"j/clients"};
+        QTest::newRow("maximized") << true << 1 << true << QList<QByteArray>{"j/clients"};
+        QTest::newRow("before Lua") << true << 0 << false
+                                    << (lua + QList<QByteArray>{"[[BATCH]]dispatch resizewindowpixel exact 480 270,address:0xabc;"
+                                                                "dispatch movewindowpixel exact 2020 185,address:0xabc"});
+    }
+
+    void onlyAFloatingWindowChangesShape() {
+        QFETCH(bool, floating);
+        QFETCH(int, fullscreen);
+        QFETCH(bool, lua);
+        QFETCH(QList<QByteArray>, asked);
+        QTemporaryDir hypr;
+        FakeHyprland fake(hypr.path());
+        QVERIFY(fake.isListening());
+        // The window is on the second of two monitors, whose top bar keeps 26.
+        fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request == "j/clients")
+                return QString("[{\"pid\":1,\"floating\":true,\"fullscreen\":0},"
+                               "{\"address\":\"0xabc\",\"pid\":%1,\"floating\":%2,\"fullscreen\":%3,"
+                               "\"at\":[2020,120],\"size\":[480,400],\"monitor\":1}]")
+                    .arg(QCoreApplication::applicationPid())
+                    .arg(floating ? "true" : "false")
+                    .arg(fullscreen)
+                    .toUtf8();
+            if (request == "j/monitors")
+                return "[{\"id\":0,\"x\":0,\"y\":0,\"width\":1920,\"height\":1080,\"scale\":1,\"transform\":0,"
+                       "\"reserved\":[0,0,0,0]},"
+                       "{\"id\":1,\"x\":1920,\"y\":0,\"width\":2560,\"height\":1600,\"scale\":1.6,\"transform\":0,"
+                       "\"reserved\":[0,26,0,0]}]";
+            return request.startsWith("eval") && !lua ? "unknown request" : "ok";
+        };
+        QWindow window;
+        window.resize(480, 400);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        Hyprland hyprland(hypr.path());
+        WindowFit fit(nullptr, &hyprland);
+        fit.fit(&window, {1920, 1080});
+        QTRY_COMPARE(fake.requests.size(), asked.size());
+        QVERIFY(hyprland.waitForIdle(1000));
+        QCOMPARE(fake.requests, asked);
     }
 
     void translatorFallsBackToEnglish() {
@@ -946,7 +1321,8 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
-        WindowFit windowFit;
+        Hyprland nowhere(QString{});
+        WindowFit windowFit(nullptr, &nowhere);
         engine.rootContext()->setContextProperty("windowFit", &windowFit);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());

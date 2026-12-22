@@ -45,5 +45,7 @@
   "WebRTC couldn't start: %1": "WebRTC kunne ikke starte: %1",
   "The host answered with something other than JSON.": "Værten svarede med noget andet end JSON.",
   "WebRTC made no offer.": "WebRTC lavede intet tilbud.",
-  "The host answered without H.264 or H.265 video.": "Værten svarede uden H.264- eller H.265-video."
+  "The host answered without H.264 or H.265 video.": "Værten svarede uden H.264- eller H.265-video.",
+  "A screen of its own": "En skærm for sig selv",
+  "Sized to this window, and resized with it": "Lavet i vinduets størrelse og følger det"
 }

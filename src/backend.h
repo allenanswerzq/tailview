@@ -29,6 +29,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
     Q_PROPERTY(QString hostName READ hostName NOTIFY stateChanged)
     Q_PROPERTY(QString displayName READ displayName NOTIFY stateChanged)
+    // Whether the session watches a screen the host made for this viewer.
+    Q_PROPERTY(bool madeScreen READ madeScreen NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap stats READ stats NOTIFY statsChanged)
     Q_PROPERTY(QString cursorName READ cursorName NOTIFY cursorChanged)
     Q_PROPERTY(bool cursorEmbedded READ cursorEmbedded NOTIFY cursorChanged)
@@ -46,14 +48,20 @@ public:
     QString message() const { return m_message; }
     QString hostName() const { return m_current.hostName; }
     QString displayName() const { return m_current.displayName; }
+    bool madeScreen() const { return m_current.madeScreen; }
     QVariantMap stats() const { return m_stats; }
     QString cursorName() const { return m_cursorName; }
     bool cursorEmbedded() const { return m_cursorEmbedded; }
 
     Q_INVOKABLE void refresh();
-    // Starts watching the display on this row, asking for no more pixels
-    // than the screen has.
-    Q_INVOKABLE void connectTo(int row, int screenWidth = 0, int screenHeight = 0);
+    // Starts watching the display on this row. viewer is where the picture
+    // goes: width and height, the window's pixels, which a screen made for
+    // it takes; scale, its device pixel ratio; refreshRate; and screenWidth
+    // and screenHeight, the pixels of its screen, more than which a real
+    // display's picture never has.
+    Q_INVOKABLE void connectTo(int row, const QVariantMap &viewer = {});
+    // The window changed: a screen made for it follows.
+    Q_INVOKABLE void fitScreen(const QVariantMap &viewer);
     Q_INVOKABLE void stop();
     // Adds a host by its name or address on the tailnet. False when it
     // isn't one.
@@ -68,6 +76,8 @@ public:
     // The address with the scheme and port a host listens on, HTTP on 7450
     // unless it says otherwise. Invalid when it isn't an address.
     static QUrl hostUrl(const QString &address);
+    // The screen a viewer (as connectTo has it) would have made for it.
+    static ScreenSpec screenFor(const QVariantMap &viewer);
 
 signals:
     void searchingChanged();
@@ -83,6 +93,7 @@ private:
         QString displayId;
         QString displayName;
         bool hostHasH265 = true;
+        bool madeScreen = false;
     };
 
     HostEntry *entry(const QUrl &url);
