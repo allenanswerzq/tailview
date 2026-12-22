@@ -6,9 +6,12 @@
 #include <QLocale>
 #include <QRectF>
 #include <QSet>
+#include <QTimer>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <utility>
 
 #include "hyprland.h"
 
@@ -58,15 +61,33 @@ QByteArray mirrorScript(const QStringList &monitors, const QString &target) {
            "end end";
 }
 
-// A workspace as Hyprland's dispatchers name it, from what monitors -j says
-// a monitor shows; empty when it shows none.
-QString workspaceName(const QJsonObject &monitor) {
+bool sameWorkspace(const QJsonObject &a, const QJsonObject &b) {
+    if (a.contains("id") && b.contains("id"))
+        return a.value("id").toInteger() == b.value("id").toInteger();
+    return !a.value("name").toString().isEmpty() && a.value("name") == b.value("name");
+}
+
+// The window last in use on the workspace a monitor shows, from what
+// monitors -j and clients -j say; empty when it has none. A window keeps its
+// address wherever its workspace goes, where the workspace's number may
+// change: Omarchy, for one, numbers workspaces by monitor.
+QString lastWindow(const QJsonArray &clients, const QJsonObject &monitor) {
     const QJsonObject workspace = monitor.value("activeWorkspace").toObject();
-    const int id = workspace.value("id").toInt();
-    const QString name = workspace.value("name").toString();
-    if (id > 0)
-        return QString::number(id);
-    return name.isEmpty() ? QString() : QStringLiteral("name:") + name;
+    QString address;
+    qint64 latest = std::numeric_limits<qint64>::max();
+    for (const QJsonValue &value : clients) {
+        const QJsonObject client = value.toObject();
+        // Those never in use come last.
+        qint64 order = client.value("focusHistoryID").toInteger(-1);
+        if (order < 0)
+            order = std::numeric_limits<qint64>::max() - 1;
+        if (client.value("mapped").toBool(true) && sameWorkspace(client.value("workspace").toObject(), workspace)
+            && order < latest) {
+            address = client.value("address").toString();
+            latest = order;
+        }
+    }
+    return address;
 }
 
 // A rule without a mirror keeps the one before: it is cleared by name.
@@ -87,9 +108,11 @@ QByteArray monitorKeyword(const QJsonObject &monitor, const QString &mirror) {
     return line;
 }
 
-QByteArray showWorkspace(bool lua, const QString &workspace) {
-    return lua ? "eval hl.dispatch(hl.dsp.focus({ workspace = " + Hyprland::lua(workspace) + " }))"
-               : "dispatch workspace " + workspace.toUtf8();
+// Brings a window's workspace to front on its monitor, and the window in use.
+QByteArray focusWindow(bool lua, const QString &address) {
+    const QString window = QStringLiteral("address:") + address;
+    return lua ? "eval hl.dispatch(hl.dsp.focus({ window = " + Hyprland::lua(window) + " }))"
+               : "dispatch focuswindow " + window.toUtf8();
 }
 
 QByteArray focusMonitor(bool lua, const QString &monitor) {
@@ -112,6 +135,95 @@ QRectF layoutRect(const QJsonObject &monitor) {
     if (monitor.value("transform").toInt() % 2)
         size.transpose();
     return {QPointF(monitor.value("x").toDouble(), monitor.value("y").toDouble()), size};
+}
+
+// Hyprland applies a monitor's rule on its next frame: how often to look
+// again for it, and how many times at most.
+constexpr int kLookAgainMs = 25;
+constexpr int kLooks = 80;
+
+QStringList namesOf(const QList<QJsonObject> &monitors) {
+    QStringList names;
+    for (const QJsonObject &monitor : monitors)
+        names << monitor.value("name").toString();
+    return names;
+}
+
+QJsonObject monitorNamed(const QJsonArray &monitors, const QString &name) {
+    for (const QJsonValue &value : monitors) {
+        if (value.toObject().value("name").toString() == name)
+            return value.toObject();
+    }
+    return {};
+}
+
+// Whether each of names mirrors output, as monitors -j has them; so too
+// once output is gone, with nothing to mirror.
+bool mirrorEach(const QJsonArray &monitors, const QStringList &names, const QString &output) {
+    const QJsonObject made = monitorNamed(monitors, output);
+    if (!made.contains("id"))
+        return true;
+    const QString id = QString::number(made.value("id").toInteger());
+    for (const QJsonValue &value : monitors) {
+        const QJsonObject monitor = value.toObject();
+        if (names.contains(monitor.value("name").toString())
+            && monitor.value("mirrorOf").toVariant().toString() != id)
+            return false;
+    }
+    return true;
+}
+
+// Whether each monitor, as monitors -j had it before it mirrored, has its own
+// place in the layout back.
+bool backInPlace(const QJsonArray &monitors, const QList<QJsonObject> &before) {
+    for (const QJsonObject &was : before) {
+        const QJsonObject now = monitorNamed(monitors, was.value("name").toString());
+        if (!now.isEmpty() && (now.value("mirrorOf").toVariant().toString() != "none" || layoutRect(now) != layoutRect(was)))
+            return false;
+    }
+    return true;
+}
+
+// Whether a monitor mirrors one of the screens made, as monitors -j all has
+// them.
+bool mirrorsMade(const QJsonArray &monitors) {
+    QSet<QString> made;
+    for (const QJsonValue &value : monitors) {
+        const QJsonObject monitor = value.toObject();
+        if (VirtualScreens::isMade(monitor.value("name").toString()))
+            made.insert(QString::number(monitor.value("id").toInteger()));
+    }
+    for (const QJsonValue &value : monitors) {
+        if (made.contains(value.toObject().value("mirrorOf").toVariant().toString()))
+            return true;
+    }
+    return false;
+}
+
+// Whether Hyprland can bring window to front, as monitors -j all and
+// clients -j have it: a monitor is in use, and the window is on one that
+// shows workspaces. Hyprland brings a workspace to front through the monitor
+// in use, and has none for a moment when one goes that every other mirrors.
+bool canShow(const QJsonArray &monitors, const QJsonArray &clients, const QString &window) {
+    bool inUse = false;
+    QSet<qint64> showing;
+    for (const QJsonValue &value : monitors) {
+        const QJsonObject monitor = value.toObject();
+        inUse = inUse || monitor.value("focused").toBool();
+        if (!monitor.value("disabled").toBool() && monitor.value("mirrorOf").toVariant().toString() == "none")
+            showing.insert(monitor.value("id").toInteger(-1));
+    }
+    for (const QJsonValue &value : clients) {
+        const QJsonObject client = value.toObject();
+        if (client.value("address").toString() == window)
+            return inUse && showing.contains(client.value("monitor").toInteger(-1));
+    }
+    return false;
+}
+
+void finish(const std::function<void()> &done) {
+    if (done)
+        done();
 }
 
 } // namespace
@@ -151,6 +263,18 @@ void VirtualScreens::whenIdle(std::function<void()> then) {
     });
 }
 
+void VirtualScreens::whenMonitors(std::function<bool(const QJsonArray &)> ready,
+                                  std::function<void(const QJsonArray &)> then, int looks) {
+    m_hyprland->request("j/monitors all", [this, ready, then, looks](bool ok, const QByteArray &reply) {
+        const QJsonArray monitors = ok ? QJsonDocument::fromJson(reply).array() : QJsonArray();
+        if (!ok || looks <= 1 || ready(monitors)) {
+            then(monitors);
+            return;
+        }
+        QTimer::singleShot(kLookAgainMs, this, [this, ready, then, looks] { whenMonitors(ready, then, looks - 1); });
+    });
+}
+
 void VirtualScreens::start(std::function<void(const QString &error)> done) {
     if (!m_hyprland->eventsSocket().isEmpty())
         m_events.connectToServer(m_hyprland->eventsSocket(), QIODevice::ReadOnly);
@@ -161,16 +285,20 @@ void VirtualScreens::start(std::function<void(const QString &error)> done) {
             return;
         }
         m_lua = answeredOk(ok, reply);
-        m_hyprland->request("j/monitors all", [this, done](bool ok, const QByteArray &reply) {
-            for (const QJsonValue &value : QJsonDocument::fromJson(reply).array()) {
-                const QString name = value.toObject().value("name").toString();
-                if (ok && isMade(name))
-                    m_hyprland->request("output remove " + name.toUtf8());
-            }
-            if (m_lua)
-                m_hyprland->request(kRestoreScript);
-            whenIdle([done] { done({}); });
-        });
+        // What a host before this one had mirrored gets its own settings
+        // back before the screens it left go, as when one goes now.
+        if (m_lua)
+            m_hyprland->request(kRestoreScript);
+        whenMonitors([this](const QJsonArray &monitors) { return !m_lua || !mirrorsMade(monitors); },
+                     [this, done](const QJsonArray &monitors) {
+                         for (const QJsonValue &value : monitors) {
+                             const QString name = value.toObject().value("name").toString();
+                             if (isMade(name))
+                                 m_hyprland->request("output remove " + name.toUtf8());
+                         }
+                         whenIdle([done] { done({}); });
+                     },
+                     kLooks);
     });
 }
 
@@ -189,19 +317,31 @@ void VirtualScreens::create(const ScreenSpec &spec, Made done) {
             return;
         }
         QSet<QString> taken;
-        // This computer's own monitors, the one in use first.
+        // This computer's own monitors, the one in use first, which mirror
+        // the first screen made. And the monitors a screen may take the place
+        // of, the one in use first: those that mirror it, and any Hyprland
+        // lets go for it, as it does the output it stands in with while there
+        // is no other.
         QList<QJsonObject> own;
+        QList<QJsonObject> before;
         for (const QJsonValue &value : QJsonDocument::fromJson(reply).array()) {
             const QJsonObject monitor = value.toObject();
             const QString name = monitor.value("name").toString();
             taken.insert(name);
-            if (!monitor.value("disabled").toBool() && monitor.value("mirrorOf").toVariant().toString() == "none"
-                && isOwn(name)) {
-                if (monitor.value("focused").toBool())
+            if (isMade(name) || monitor.value("disabled").toBool()
+                || monitor.value("mirrorOf").toVariant().toString() != "none")
+                continue;
+            const bool focused = monitor.value("focused").toBool();
+            if (isOwn(name)) {
+                if (focused)
                     own.prepend(monitor);
                 else
                     own.append(monitor);
             }
+            if (focused)
+                before.prepend(monitor);
+            else if (isOwn(name))
+                before.append(monitor);
         }
         for (const Screen &screen : std::as_const(m_screens))
             taken.insert(screen.output);
@@ -209,77 +349,156 @@ void VirtualScreens::create(const ScreenSpec &spec, Made done) {
         for (int n = 1; output.isEmpty() || taken.contains(output); ++n)
             output = kPrefix + QString::number(n);
 
-        // The rule first, so the screen starts at its size.
-        m_hyprland->request(rule(output, spec), [this, output, spec, own, done](bool ok, const QByteArray &reply) {
-            if (!answeredOk(ok, reply)) {
-                done({}, why(ok, reply));
-                return;
-            }
-            m_hyprland->request("output create headless " + output.toUtf8(),
-                                [this, output, spec, own, done](bool ok, const QByteArray &reply) {
-                                    if (!answeredOk(ok, reply)) {
-                                        done({}, why(ok, reply));
-                                        return;
-                                    }
-                                    m_screens.append({output, spec});
-                                    if (!m_mirrored.isEmpty() || own.isEmpty()) {
-                                        done(output, {});
-                                        return;
-                                    }
-                                    mirror(output, own, [this, output, own, done] {
-                                        // Hyprland gives a new screen a new workspace, and
-                                        // what these monitors showed goes behind it: in front
-                                        // with it, on the screen in use.
-                                        if (const QString front = workspaceName(own.first()); !front.isEmpty()) {
-                                            m_hyprland->request(focusMonitor(m_lua, output));
-                                            m_hyprland->request(showWorkspace(m_lua, front));
+        const auto make = [this, output, spec, own, done](const QList<Front> &fronts) {
+            // The rule first, so the screen starts at its size.
+            m_hyprland->request(rule(output, spec), [this, output, spec, own, fronts, done](bool ok,
+                                                                                           const QByteArray &reply) {
+                if (!answeredOk(ok, reply)) {
+                    done({}, why(ok, reply));
+                    return;
+                }
+                m_hyprland->request("output create headless " + output.toUtf8(),
+                                    [this, output, spec, own, fronts, done](bool ok, const QByteArray &reply) {
+                                        if (!answeredOk(ok, reply)) {
+                                            done({}, why(ok, reply));
+                                            return;
                                         }
-                                        whenIdle([output, done] { done(output, {}); });
+                                        m_screens.append({output, spec});
+                                        QStringList mirroring;
+                                        if (m_mirrored.isEmpty() && !own.isEmpty()) {
+                                            mirror(output, own);
+                                            mirroring = namesOf(own);
+                                        }
+                                        takeFront(output, fronts, mirroring, [this, output, done] {
+                                            whenIdle([output, done] { done(output, {}); });
+                                        });
                                     });
-                                });
+            });
+        };
+        if (before.isEmpty()) {
+            make({});
+            return;
+        }
+        m_hyprland->request("j/clients", [before, make](bool ok, const QByteArray &reply) {
+            const QJsonArray clients = ok ? QJsonDocument::fromJson(reply).array() : QJsonArray();
+            QList<Front> fronts;
+            for (const QJsonObject &monitor : before)
+                fronts.append({monitor.value("name").toString(), lastWindow(clients, monitor)});
+            make(fronts);
         });
     });
 }
 
-void VirtualScreens::mirror(const QString &output, const QList<QJsonObject> &monitors, std::function<void()> then) {
+void VirtualScreens::takeFront(const QString &output, const QList<Front> &fronts, const QStringList &mirroring,
+                               std::function<void()> then) {
+    if (fronts.isEmpty()) {
+        then();
+        return;
+    }
+    // Hyprland mirrors on its next frame, and puts in use then the first
+    // monitor it has, the one that now mirrors: once it has.
+    whenMonitors([output, mirroring](const QJsonArray &monitors) { return mirrorEach(monitors, mirroring, output); },
+                 [this, output, fronts, then](const QJsonArray &monitors) {
+                     const QJsonObject made = monitorNamed(monitors, output);
+                     if (!made.contains("id")) {
+                         then();
+                         return;
+                     }
+                     const qint64 id = made.value("id").toInteger();
+                     const auto front = std::find_if(fronts.cbegin(), fronts.cend(), [&](const Front &front) {
+                         const QJsonObject monitor = monitorNamed(monitors, front.monitor);
+                         return monitor.isEmpty()
+                                || monitor.value("mirrorOf").toVariant().toString() == QString::number(id);
+                     });
+                     if (front == fronts.cend()) {
+                         then();
+                         return;
+                     }
+                     // The screen is the one in use now.
+                     m_hyprland->request(focusMonitor(m_lua, output));
+                     if (front->window.isEmpty()) {
+                         then();
+                         return;
+                     }
+                     // Hyprland gives a new screen a new workspace, and what the
+                     // monitor showed goes behind it: in front with its window,
+                     // when it came to this screen.
+                     m_hyprland->request("j/clients", [this, window = front->window, id, then](bool ok,
+                                                                                             const QByteArray &reply) {
+                         for (const QJsonValue &value : QJsonDocument::fromJson(reply).array()) {
+                             const QJsonObject client = value.toObject();
+                             if (ok && client.value("address").toString() == window
+                                 && client.value("monitor").toInteger(-1) == id) {
+                                 m_hyprland->request(focusWindow(m_lua, window));
+                                 break;
+                             }
+                         }
+                         then();
+                     });
+                 },
+                 kLooks);
+}
+
+void VirtualScreens::mirror(const QString &output, const QList<QJsonObject> &monitors) {
     m_mirrored = output;
     m_mirrors = monitors;
     if (m_lua) {
-        QStringList names;
-        for (const QJsonObject &monitor : monitors)
-            names << monitor.value("name").toString();
-        m_hyprland->request(mirrorScript(names, output), [then](bool, const QByteArray &) { then(); });
+        m_hyprland->request(mirrorScript(namesOf(monitors), output));
         return;
     }
     for (const QJsonObject &monitor : monitors)
         m_hyprland->request(monitorKeyword(monitor, output));
-    whenIdle(then);
 }
 
-void VirtualScreens::unmirror(const QJsonObject &made, std::optional<QPointF> cursor) {
+void VirtualScreens::unmirror(const QString &output, const QJsonObject &made, const QString &window,
+                              std::optional<QPointF> cursor, std::function<void()> done) {
+    const QList<QJsonObject> mirrors = m_mirrors;
+    m_mirrored.clear();
+    m_mirrors.clear();
     if (m_lua) {
         m_hyprland->request(kRestoreScript);
     } else {
-        for (const QJsonObject &monitor : std::as_const(m_mirrors))
+        for (const QJsonObject &monitor : mirrors)
             m_hyprland->request(monitorKeyword(monitor, {}));
     }
-    // The workspaces come back with the monitors, but Hyprland shows each one
-    // a new, empty workspace and focuses none of them: the pointer goes where
-    // it was on the screen, now on the monitor that was in use, and that
-    // monitor shows what the screen did.
-    const QRectF from = layoutRect(made);
-    const QRectF to = m_mirrors.isEmpty() ? QRectF() : layoutRect(m_mirrors.first());
-    if (cursor && from.contains(*cursor) && !to.isEmpty()) {
-        const double x = to.x() + (cursor->x() - from.x()) / from.width() * to.width();
-        const double y = to.y() + (cursor->y() - from.y()) / from.height() * to.height();
-        const QPoint at(int(std::clamp(std::floor(x), to.left(), std::ceil(to.right()) - 1)),
-                        int(std::clamp(std::floor(y), to.top(), std::ceil(to.bottom()) - 1)));
-        m_hyprland->request(moveCursor(m_lua, at));
-    }
-    if (const QString shown = workspaceName(made); !shown.isEmpty())
-        m_hyprland->request(showWorkspace(m_lua, shown));
-    m_mirrored.clear();
-    m_mirrors.clear();
+    // The screen goes once the monitors have their places back, on Hyprland's
+    // next frame. While every other monitor mirrors a screen that goes,
+    // Hyprland has none to put in use, and bringing a workspace to front then,
+    // as Omarchy does when a monitor goes, brings Hyprland down.
+    whenMonitors(
+        [mirrors](const QJsonArray &monitors) { return backInPlace(monitors, mirrors); },
+        [this, output, made, window, cursor, mirrors, done](const QJsonArray &) {
+            // Its workspaces go to the monitor in use, which shows a new, empty
+            // one meanwhile.
+            m_hyprland->request("output remove " + output.toUtf8());
+            whenMonitors(
+                [output](const QJsonArray &monitors) { return monitorNamed(monitors, output).isEmpty(); },
+                [this, made, window, cursor, mirrors, done](const QJsonArray &monitors) {
+                    // The pointer goes where it was on the screen, now on the
+                    // monitor that was in use, and the window in use on the
+                    // screen is in front again, wherever it went.
+                    const QRectF from = layoutRect(made);
+                    const QRectF to = mirrors.isEmpty() ? QRectF() : layoutRect(mirrors.first());
+                    if (cursor && from.contains(*cursor) && !to.isEmpty()) {
+                        const double x = to.x() + (cursor->x() - from.x()) / from.width() * to.width();
+                        const double y = to.y() + (cursor->y() - from.y()) / from.height() * to.height();
+                        const QPoint at(int(std::clamp(std::floor(x), to.left(), std::ceil(to.right()) - 1)),
+                                        int(std::clamp(std::floor(y), to.top(), std::ceil(to.bottom()) - 1)));
+                        m_hyprland->request(moveCursor(m_lua, at));
+                    }
+                    if (window.isEmpty()) {
+                        whenIdle([done] { finish(done); });
+                        return;
+                    }
+                    m_hyprland->request("j/clients", [this, monitors, window, done](bool ok, const QByteArray &reply) {
+                        if (ok && canShow(monitors, QJsonDocument::fromJson(reply).array(), window))
+                            m_hyprland->request(focusWindow(m_lua, window));
+                        whenIdle([done] { finish(done); });
+                    });
+                },
+                kLooks);
+        },
+        kLooks);
 }
 
 void VirtualScreens::resize(const QString &output, const ScreenSpec &spec, std::function<void(const QString &)> done) {
@@ -298,32 +517,41 @@ void VirtualScreens::resize(const QString &output, const ScreenSpec &spec, std::
 
 void VirtualScreens::remove(const QString &output) {
     m_screens.removeIf([&](const Screen &screen) { return screen.output == output; });
+    ++m_removing;
+    const auto done = [this] {
+        if (--m_removing > 0)
+            return;
+        const QList<std::function<void()>> waiting = std::exchange(m_whenRemoved, {});
+        for (const auto &then : waiting)
+            then();
+    };
     if (output != m_mirrored) {
-        m_hyprland->request("output remove " + output.toUtf8());
+        m_hyprland->request("output remove " + output.toUtf8(), [done](bool, const QByteArray &) { finish(done); });
         return;
     }
     // What this computer's monitors showed as they mirrored it, and where.
-    m_hyprland->request("j/monitors", [this, output](bool ok, const QByteArray &reply) {
-        QJsonObject made;
-        for (const QJsonValue &value : QJsonDocument::fromJson(reply).array()) {
-            if (ok && value.toObject().value("name").toString() == output)
-                made = value.toObject();
-        }
-        m_hyprland->request("j/cursorpos", [this, output, made](bool ok, const QByteArray &reply) {
-            const QJsonObject position = QJsonDocument::fromJson(reply).object();
-            std::optional<QPointF> cursor;
-            if (ok && position.contains("x") && position.contains("y"))
-                cursor = QPointF(position.value("x").toDouble(), position.value("y").toDouble());
-            // Gone first: the monitors mirroring it get their workspaces back.
-            m_hyprland->request("output remove " + output.toUtf8());
-            unmirror(made, cursor);
+    m_hyprland->request("j/monitors", [this, output, done](bool ok, const QByteArray &reply) {
+        const QJsonObject made = ok ? monitorNamed(QJsonDocument::fromJson(reply).array(), output) : QJsonObject();
+        m_hyprland->request("j/clients", [this, output, made, done](bool ok, const QByteArray &reply) {
+            const QString window = ok ? lastWindow(QJsonDocument::fromJson(reply).array(), made) : QString();
+            m_hyprland->request("j/cursorpos", [this, output, made, window, done](bool ok, const QByteArray &reply) {
+                const QJsonObject position = QJsonDocument::fromJson(reply).object();
+                std::optional<QPointF> cursor;
+                if (ok && position.contains("x") && position.contains("y"))
+                    cursor = QPointF(position.value("x").toDouble(), position.value("y").toDouble());
+                unmirror(output, made, window, cursor, done);
+            });
         });
     });
 }
 
-void VirtualScreens::removeAll() {
+void VirtualScreens::removeAll(std::function<void()> done) {
     for (const QString &output : outputs())
         remove(output);
+    if (m_removing == 0)
+        finish(done);
+    else if (done)
+        m_whenRemoved << done;
 }
 
 void VirtualScreens::eventsArrived() {
@@ -345,5 +573,18 @@ void VirtualScreens::reapply() {
         return;
     const QString output = m_mirrored;
     const QList<QJsonObject> monitors = m_mirrors;
-    mirror(output, monitors, [] {});
+    // The reload stopped the mirroring, and mirroring again brings what the
+    // monitors show now, a new workspace, to front on the screen: what the
+    // screen showed comes back after.
+    m_hyprland->request("j/monitors", [this, output, monitors](bool ok, const QByteArray &reply) {
+        const QJsonObject made = ok ? monitorNamed(QJsonDocument::fromJson(reply).array(), output) : QJsonObject();
+        m_hyprland->request("j/clients", [this, output, monitors, made](bool ok, const QByteArray &reply) {
+            // Unless the screen has gone meanwhile.
+            if (m_mirrored != output || !outputs().contains(output))
+                return;
+            const QString window = ok ? lastWindow(QJsonDocument::fromJson(reply).array(), made) : QString();
+            mirror(output, monitors);
+            takeFront(output, {{monitors.first().value("name").toString(), window}}, namesOf(monitors), [] {});
+        });
+    });
 }

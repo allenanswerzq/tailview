@@ -377,19 +377,39 @@ private:
     QList<QPointer<QLocalSocket>> m_listeners;
 };
 
-// Monitors as Hyprland lists them, by name: a fake's state. A laptop's
-// panel, 1600 × 1000 in the layout; a screen made, 1280 × 800 right of it.
-QByteArray monitorsJson(const QStringList &names) {
+// Monitors as Hyprland lists them, by name, the first in use, each with the
+// one it mirrors in mirrors, and where at says when not in its own place: a
+// fake's state. A laptop's panel, 1600 × 1000 in the layout; a screen made,
+// 1280 × 800 right of it.
+QByteArray monitorsJson(const QStringList &names, const QHash<QString, QString> &mirrors = {},
+                        const QHash<QString, QPoint> &at = {}) {
     QJsonArray monitors;
     for (const QString &name : names) {
         const bool made = VirtualScreens::isMade(name);
-        monitors.append(QJsonObject{{"name", name}, {"disabled", false}, {"mirrorOf", "none"},
+        const qsizetype mirrored = names.indexOf(mirrors.value(name));
+        const QPoint place = at.value(name, QPoint(made ? 1600 : 0, 0));
+        monitors.append(QJsonObject{{"id", names.indexOf(name)}, {"name", name}, {"focused", name == names.first()},
+                                    {"disabled", false},
+                                    {"mirrorOf", mirrored < 0 ? QString("none") : QString::number(mirrored)},
                                     {"width", made ? 1600 : 2560}, {"height", made ? 1000 : 1600},
-                                    {"refreshRate", 60.0}, {"x", made ? 1600 : 0}, {"y", 0},
+                                    {"refreshRate", 60.0}, {"x", place.x()}, {"y", place.y()},
                                     {"scale", made ? 1.25 : 1.6}, {"transform", 0},
                                     {"activeWorkspace", QJsonObject{{"id", 7}, {"name", "7"}}}});
     }
     return QJsonDocument(monitors).toJson(QJsonDocument::Compact);
+}
+
+// Windows as Hyprland lists them, a fake's state: on the monitor with that
+// id, 0xa and 0xb on the workspace given, 0xb in use after 0xa, 0xd never; and
+// 0xc on another, in use since.
+QByteArray clientsJson(qsizetype monitor, const QJsonObject &workspace) {
+    const auto window = [&](const char *address, const QJsonObject &on, int order) {
+        return QJsonObject{{"address", address}, {"mapped", true}, {"workspace", on},
+                           {"monitor", monitor}, {"focusHistoryID", order}};
+    };
+    const QJsonArray clients{window("0xc", QJsonObject{{"id", 3}, {"name", "3"}}, 0), window("0xd", workspace, -1),
+                             window("0xa", workspace, 2), window("0xb", workspace, 1)};
+    return QJsonDocument(clients).toJson(QJsonDocument::Compact);
 }
 
 HostServer::Options loopback(bool allowLocal) {
@@ -767,21 +787,54 @@ private slots:
         QTemporaryDir hypr;
         QTemporaryDir drm;
         // eDP-1 is a connector of this computer's; FALLBACK isn't; and a host
-        // before this one left TAILVIEW-1 behind.
+        // before this one left TAILVIEW-1 behind, with eDP-1 mirroring it.
         QVERIFY(write(drm.filePath("card1-eDP-1"), {}));
         QStringList outputs{"eDP-1", "FALLBACK", "TAILVIEW-1"};
+        QHash<QString, QString> mirrors{{"eDP-1", "TAILVIEW-1"}};
+        QHash<QString, QPoint> at{{"eDP-1", QPoint(1600, 0)}};
+        QString windowsOn = "TAILVIEW-1";
+        // Hyprland applies a monitor's rule on its next frame: here, by the
+        // second time it is asked for its monitors after.
+        int mirrorIn = 0;
+        int restoreIn = 0;
+        // Hyprland has no monitor in use once one goes that every other
+        // mirrors, and goes down if a workspace comes to front then.
+        bool lostTrack = false;
         FakeHyprland fake(hypr.path());
         QVERIFY(fake.isListening());
         fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request == "j/monitors all" && mirrorIn > 0 && --mirrorIn == 0) {
+                // A monitor that mirrors goes where the screen is, and its
+                // workspaces go to the screen.
+                mirrors.insert("eDP-1", "TAILVIEW-1");
+                at.insert("eDP-1", QPoint(1600, 0));
+                windowsOn = "TAILVIEW-1";
+            }
+            if (request == "j/monitors all" && restoreIn > 0 && --restoreIn == 0) {
+                mirrors.clear();
+                at.clear();
+            }
             if (request == "j/monitors all" || request == "j/monitors")
-                return monitorsJson(outputs);
+                return monitorsJson(outputs, mirrors, at);
+            if (request == "j/clients")
+                return clientsJson(outputs.indexOf(windowsOn), QJsonObject{{"id", 7}, {"name", "7"}});
             // A quarter of the way across the screen made, and down it.
             if (request == "j/cursorpos")
                 return R"({"x":1920,"y":200})";
+            if (request.startsWith("eval __tailview = __tailview or {}"))
+                mirrorIn = 2;
+            if (request.startsWith("eval if __tailview then"))
+                restoreIn = 2;
             if (request.startsWith("output create headless "))
                 outputs << QString::fromUtf8(request.mid(qstrlen("output create headless ")));
-            if (request.startsWith("output remove "))
-                outputs.removeAll(QString::fromUtf8(request.mid(qstrlen("output remove "))));
+            // A screen's workspaces go to the monitor in use when it goes.
+            if (request.startsWith("output remove ")) {
+                const QString gone = QString::fromUtf8(request.mid(qstrlen("output remove ")));
+                lostTrack = lostTrack || mirrors.values().contains(gone);
+                outputs.removeAll(gone);
+                if (windowsOn == gone)
+                    windowsOn = "eDP-1";
+            }
             return "ok";
         };
         Hyprland hyprland(hypr.path());
@@ -790,11 +843,15 @@ private slots:
         screens.start([&](const QString &why) { error = why; });
         QTRY_COMPARE(error, QString());
         QCOMPARE(outputs, (QStringList{"eDP-1", "FALLBACK"}));
-        QCOMPARE(fake.requests.size(), 4);
-        QCOMPARE(fake.requests.mid(0, 3),
-                 (QList<QByteArray>{"eval __tailview = __tailview", "j/monitors all", "output remove TAILVIEW-1"}));
-        // What a host before had mirrored gets its own settings back.
-        QVERIFY(fake.requests[3].startsWith("eval if __tailview then"));
+        // What a host before had mirrored gets its own settings back, and
+        // then the screen goes.
+        QCOMPARE(fake.requests.size(), 5);
+        QCOMPARE(fake.requests[0], QByteArray("eval __tailview = __tailview"));
+        QVERIFY(fake.requests[1].startsWith("eval if __tailview then"));
+        QCOMPARE(fake.requests.mid(2),
+                 (QList<QByteArray>{"j/monitors all", "j/monitors all", "output remove TAILVIEW-1"}));
+        QVERIFY(!lostTrack);
+        QCOMPARE(windowsOn, QString("eDP-1"));
 
         // The first screen is made at its size, and this computer's own
         // monitor mirrors it.
@@ -806,16 +863,20 @@ private slots:
         });
         QTRY_COMPARE(made, QString("TAILVIEW-1"));
         QCOMPARE(error, QString());
-        QCOMPARE(fake.requests.size(), 6);
-        QCOMPARE(fake.requests[1], QByteArray("eval hl.monitor({ output = \"TAILVIEW-1\", mode = \"1600x1000@60.000\", "
+        QCOMPARE(fake.requests.size(), 10);
+        QCOMPARE(fake.requests.mid(0, 2), (QList<QByteArray>{"j/monitors all", "j/clients"}));
+        QCOMPARE(fake.requests[2], QByteArray("eval hl.monitor({ output = \"TAILVIEW-1\", mode = \"1600x1000@60.000\", "
                                               "position = \"auto\", scale = 1.25 })"));
-        QCOMPARE(fake.requests[2], QByteArray("output create headless TAILVIEW-1"));
-        QVERIFY(fake.requests[3].contains("\"eDP-1\""));
-        QVERIFY(fake.requests[3].contains("mirror = \"TAILVIEW-1\""));
-        QVERIFY(!fake.requests[3].contains("FALLBACK"));
-        // It shows what the monitor did.
-        QCOMPARE(fake.requests.mid(4), (QList<QByteArray>{"eval hl.dispatch(hl.dsp.focus({ monitor = \"TAILVIEW-1\" }))",
-                                                          "eval hl.dispatch(hl.dsp.focus({ workspace = \"7\" }))"}));
+        QCOMPARE(fake.requests[3], QByteArray("output create headless TAILVIEW-1"));
+        QVERIFY(fake.requests[4].contains("\"eDP-1\""));
+        QVERIFY(fake.requests[4].contains("mirror = \"TAILVIEW-1\""));
+        QVERIFY(!fake.requests[4].contains("FALLBACK"));
+        // Once the monitor mirrors it, it is in use, and shows what the
+        // monitor did: the window last in use there in front.
+        QCOMPARE(fake.requests.mid(5), (QList<QByteArray>{"j/monitors all", "j/monitors all",
+                                                          "eval hl.dispatch(hl.dsp.focus({ monitor = \"TAILVIEW-1\" }))",
+                                                          "j/clients",
+                                                          "eval hl.dispatch(hl.dsp.focus({ window = \"address:0xb\" }))"}));
 
         // A second viewer's screen is its own, and nothing mirrors it.
         fake.requests.clear();
@@ -838,52 +899,86 @@ private slots:
         QCOMPARE(fake.requests, (QList<QByteArray>{"eval hl.monitor({ output = \"TAILVIEW-2\", mode = \"1024x768\", "
                                                    "position = \"auto\", scale = 1 })"}));
 
-        // A config reload forgets what was set while Hyprland ran: set again.
+        // A config reload forgets what was set while Hyprland ran, and the
+        // monitor stops mirroring: set again, and the screen shows what it did.
         fake.requests.clear();
         QTRY_COMPARE(fake.listeners(), 1);
+        mirrors.clear();
         fake.tell("configreloaded>>");
-        QTRY_COMPARE(fake.requests.size(), 3);
+        QTRY_COMPARE(fake.requests.size(), 10);
         QVERIFY(fake.requests[0].contains("TAILVIEW-1") && fake.requests[0].contains("1600x1000@60.000"));
         QVERIFY(fake.requests[1].contains("TAILVIEW-2") && fake.requests[1].contains("1024x768"));
-        QVERIFY(fake.requests[2].contains("mirror = \"TAILVIEW-1\""));
+        QCOMPARE(fake.requests.mid(2, 2), (QList<QByteArray>{"j/monitors", "j/clients"}));
+        QVERIFY(fake.requests[4].contains("mirror = \"TAILVIEW-1\""));
+        QCOMPARE(fake.requests.mid(5), (QList<QByteArray>{"j/monitors all", "j/monitors all",
+                                                          "eval hl.dispatch(hl.dsp.focus({ monitor = \"TAILVIEW-1\" }))",
+                                                          "j/clients",
+                                                          "eval hl.dispatch(hl.dsp.focus({ window = \"address:0xb\" }))"}));
 
-        // The monitor gets its settings back once the screen it mirrors goes.
+        // The monitor gets its settings back, and then the screen it mirrors
+        // goes. Here the host stops: the screen is going as it waits for all.
         fake.requests.clear();
         screens.remove("TAILVIEW-2");
         QVERIFY(hyprland.waitForIdle(2000));
         QCOMPARE(fake.requests, QList<QByteArray>{"output remove TAILVIEW-2"});
-        screens.removeAll();
-        QVERIFY(hyprland.waitForIdle(2000));
-        QCOMPARE(fake.requests.size(), 7);
-        QCOMPARE(fake.requests.mid(1, 3), (QList<QByteArray>{"j/monitors", "j/cursorpos", "output remove TAILVIEW-1"}));
+        screens.remove("TAILVIEW-1");
+        bool gone = false;
+        screens.removeAll([&] { gone = true; });
+        QVERIFY(!gone);
+        QTRY_VERIFY(gone);
+        QCOMPARE(fake.requests.size(), 12);
+        QCOMPARE(fake.requests.mid(1, 3), (QList<QByteArray>{"j/monitors", "j/clients", "j/cursorpos"}));
         QVERIFY(fake.requests[4].startsWith("eval if __tailview then"));
         // Hyprland keeps a mirror a rule doesn't name.
         QVERIFY(fake.requests[4].contains("rule.mirror = \"\""));
-        // The pointer stays where it was on the screen, now on the monitor,
-        // and the monitor shows the workspace the screen had in front.
-        QCOMPARE(fake.requests.mid(5), (QList<QByteArray>{"eval hl.dispatch(hl.dsp.cursor.move({ x = 400, y = 250 }))",
-                                                          "eval hl.dispatch(hl.dsp.focus({ workspace = \"7\" }))"}));
+        // Once the monitor is back in its place, the screen goes; then the
+        // pointer stays where it was on the screen, now on the monitor, and
+        // the window in use on the screen is in front again.
+        QCOMPARE(fake.requests.mid(5), (QList<QByteArray>{"j/monitors all", "j/monitors all",
+                                                          "output remove TAILVIEW-1", "j/monitors all",
+                                                          "eval hl.dispatch(hl.dsp.cursor.move({ x = 400, y = 250 }))",
+                                                          "j/clients",
+                                                          "eval hl.dispatch(hl.dsp.focus({ window = \"address:0xb\" }))"}));
+        QVERIFY(!lostTrack);
         QCOMPARE(outputs, (QStringList{"eDP-1", "FALLBACK"}));
         QVERIFY(screens.outputs().isEmpty());
     }
 
-    void aHyprlandBeforeLuaTakesKeywords() {
+    // A computer with no monitor of its own: Hyprland stands in with an
+    // output of its own while there is no other, and lets it go for the first
+    // screen, which shows what it did when its workspaces come along. Unless
+    // the output in use stays.
+    void aScreenTakesThePlaceOfAnOutputThatGoes_data() {
+        QTest::addColumn<QString>("inUse");
+        QTest::addColumn<bool>("goes");
+        QTest::addColumn<bool>("follow");
+        QTest::newRow("the stand-in goes") << QString("FALLBACK") << true << true;
+        QTest::newRow("its windows go elsewhere") << QString("FALLBACK") << true << false;
+        QTest::newRow("another output stays") << QString("HEADLESS-2") << false << false;
+    }
+
+    void aScreenTakesThePlaceOfAnOutputThatGoes() {
+        QFETCH(QString, inUse);
+        QFETCH(bool, goes);
+        QFETCH(bool, follow);
         QTemporaryDir hypr;
         QTemporaryDir drm;
-        QVERIFY(write(drm.filePath("card0-eDP-1"), {}));
-        QStringList outputs{"eDP-1"};
+        QStringList outputs{inUse};
+        QString windowsOn = inUse;
         FakeHyprland fake(hypr.path());
         fake.answer = [&](const QByteArray &request) -> QByteArray {
-            if (request.startsWith("eval"))
-                return "unknown request";
             if (request == "j/monitors all")
                 return monitorsJson(outputs);
-            // The screen made shows a named workspace, the pointer in its middle.
-            if (request == "j/monitors")
-                return R"([{"name":"TAILVIEW-1","x":2560,"y":0,"width":1000,"height":1000,"scale":1,"transform":0,)"
-                       R"("activeWorkspace":{"id":-1337,"name":"notes"}}])";
-            if (request == "j/cursorpos")
-                return R"({"x":3060,"y":500})";
+            if (request == "j/clients")
+                return clientsJson(outputs.indexOf(windowsOn), QJsonObject{{"id", 7}, {"name", "7"}});
+            if (request.startsWith("output create headless ")) {
+                const QString made = QString::fromUtf8(request.mid(qstrlen("output create headless ")));
+                if (goes)
+                    outputs.removeAll(inUse);
+                outputs.prepend(made);
+                if (follow)
+                    windowsOn = made;
+            }
             return "ok";
         };
         Hyprland hyprland(hypr.path());
@@ -895,16 +990,92 @@ private slots:
         QString made;
         screens.create({QSize(1600, 1000), 1.25, 60}, [&](const QString &output, const QString &) { made = output; });
         QTRY_COMPARE(made, QString("TAILVIEW-1"));
-        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors all", "keyword monitor TAILVIEW-1,1600x1000@60.000,auto,1.25",
+        // Nothing mirrors it: there is no monitor here to.
+        QCOMPARE(fake.requests.mid(3, 2), (QList<QByteArray>{"output create headless TAILVIEW-1", "j/monitors all"}));
+        QList<QByteArray> after;
+        if (goes)
+            after << "eval hl.dispatch(hl.dsp.focus({ monitor = \"TAILVIEW-1\" }))" << "j/clients";
+        if (follow)
+            after << "eval hl.dispatch(hl.dsp.focus({ window = \"address:0xb\" }))";
+        QCOMPARE(fake.requests.mid(5), after);
+
+        // A second viewer's screen takes the place of none: the screen in
+        // use is one made.
+        fake.requests.clear();
+        screens.create({QSize(1280, 800), 1, 0}, [&](const QString &output, const QString &) { made = output; });
+        QTRY_COMPARE(made, QString("TAILVIEW-2"));
+        QCOMPARE(fake.requests.size(), 3);
+        QCOMPARE(fake.requests.last(), QByteArray("output create headless TAILVIEW-2"));
+    }
+
+    void aHyprlandBeforeLuaTakesKeywords() {
+        QTemporaryDir hypr;
+        QTemporaryDir drm;
+        QVERIFY(write(drm.filePath("card0-eDP-1"), {}));
+        QStringList outputs{"eDP-1"};
+        QHash<QString, QString> mirrors;
+        QString windowsOn = "eDP-1";
+        QJsonObject shown{{"id", 7}, {"name", "7"}};
+        bool lostTrack = false;
+        FakeHyprland fake(hypr.path());
+        fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request.startsWith("eval"))
+                return "unknown request";
+            if (request == "j/monitors all")
+                return monitorsJson(outputs, mirrors);
+            if (request == "j/clients")
+                return clientsJson(outputs.indexOf(windowsOn), shown);
+            // The screen made shows a named workspace, the pointer in its middle.
+            if (request == "j/monitors")
+                return R"([{"name":"TAILVIEW-1","x":2560,"y":0,"width":1000,"height":1000,"scale":1,"transform":0,)"
+                       R"("activeWorkspace":{"id":-1337,"name":"notes"}}])";
+            if (request == "j/cursorpos")
+                return R"({"x":3060,"y":500})";
+            if (request.startsWith("keyword monitor eDP-1,")) {
+                if (const qsizetype at = request.indexOf(",mirror,"); at >= 0) {
+                    mirrors.insert("eDP-1", QString::fromUtf8(request.mid(at + qstrlen(",mirror,"))));
+                    windowsOn = mirrors.value("eDP-1");
+                } else {
+                    mirrors.clear();
+                }
+            }
+            if (request.startsWith("output create headless "))
+                outputs << QString::fromUtf8(request.mid(qstrlen("output create headless ")));
+            if (request.startsWith("output remove ")) {
+                const QString gone = QString::fromUtf8(request.mid(qstrlen("output remove ")));
+                lostTrack = lostTrack || mirrors.values().contains(gone);
+                outputs.removeAll(gone);
+                if (windowsOn == gone)
+                    windowsOn = "eDP-1";
+            }
+            return "ok";
+        };
+        Hyprland hyprland(hypr.path());
+        VirtualScreens screens(&hyprland, drm.path());
+        QString error = "not yet";
+        screens.start([&](const QString &why) { error = why; });
+        QTRY_COMPARE(error, QString());
+        fake.requests.clear();
+        QString made;
+        screens.create({QSize(1600, 1000), 1.25, 60}, [&](const QString &output, const QString &) { made = output; });
+        QTRY_COMPARE(made, QString("TAILVIEW-1"));
+        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors all", "j/clients",
+                                                   "keyword monitor TAILVIEW-1,1600x1000@60.000,auto,1.25",
                                                    "output create headless TAILVIEW-1",
                                                    "keyword monitor eDP-1,2560x1600@60.000,0x0,1.6,transform,0,mirror,TAILVIEW-1",
-                                                   "dispatch focusmonitor TAILVIEW-1", "dispatch workspace 7"}));
+                                                   "j/monitors all", "dispatch focusmonitor TAILVIEW-1",
+                                                   "j/clients", "dispatch focuswindow address:0xb"}));
+        // The viewer went to a named workspace.
+        shown = QJsonObject{{"id", -1337}, {"name", "notes"}};
         fake.requests.clear();
         screens.remove("TAILVIEW-1");
-        QVERIFY(hyprland.waitForIdle(2000));
-        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors", "j/cursorpos", "output remove TAILVIEW-1",
+        QTRY_COMPARE(fake.requests.size(), 10);
+        QCOMPARE(fake.requests, (QList<QByteArray>{"j/monitors", "j/clients", "j/cursorpos",
                                                    "keyword monitor eDP-1,2560x1600@60.000,0x0,1.6,transform,0",
-                                                   "dispatch movecursor 800 500", "dispatch workspace name:notes"}));
+                                                   "j/monitors all", "output remove TAILVIEW-1", "j/monitors all",
+                                                   "dispatch movecursor 800 500", "j/clients",
+                                                   "dispatch focuswindow address:0xb"}));
+        QVERIFY(!lostTrack);
     }
 
     void aHostThatMakesScreensListsOneFirst() {

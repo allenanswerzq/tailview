@@ -4,12 +4,16 @@
 // scale and refresh rate a viewer asks for, which Hyprland draws on like any
 // monitor and the host copies like any other. While there is one, this
 // computer's own monitors mirror the first: whoever sits here sees what the
-// viewer does, and the workspaces on those monitors move over to it, showing
-// what they showed. They get their own settings back when it goes, showing
-// what it showed last. A config reload drops every rule set
-// while Hyprland runs, so each one is set again after it.
+// viewer does, and the workspaces on those monitors move over to it, the
+// window last in use in front. On a computer with no monitor of its own,
+// Hyprland lets its stand-in output go for the first screen, which takes its
+// workspaces the same way. The monitors get their own settings back when it
+// goes, before it does, and the window last in use on it comes to front. A
+// config reload drops every rule set while Hyprland runs, so each one is set
+// again after it.
 
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QList>
 #include <QLocalSocket>
 #include <QObject>
@@ -46,7 +50,9 @@ public:
     void create(const ScreenSpec &spec, Made done);
     void resize(const QString &output, const ScreenSpec &spec, std::function<void(const QString &error)> done);
     void remove(const QString &output);
-    void removeAll();
+    // done runs once every screen is gone, those going already too, and
+    // Hyprland has done all that goes with them.
+    void removeAll(std::function<void()> done = {});
     QStringList outputs() const;
 
 private:
@@ -54,15 +60,33 @@ private:
         QString output;
         ScreenSpec spec;
     };
+    // A monitor whose place a screen made may take, and the window last in
+    // use on what it showed; empty when that was empty.
+    struct Front {
+        QString monitor;
+        QString window;
+    };
 
     QByteArray rule(const QString &output, const ScreenSpec &spec) const;
-    void mirror(const QString &output, const QList<QJsonObject> &monitors, std::function<void()> then);
-    // Gives the monitors their own settings back once made, the screen they
-    // mirrored as monitors -j had it, is gone; and the one in use what it
-    // showed, and the pointer where it was on it.
-    void unmirror(const QJsonObject &made, std::optional<QPointF> cursor);
+    // Has monitors, as monitors -j had them, mirror output.
+    void mirror(const QString &output, const QList<QJsonObject> &monitors);
+    // Once the monitors named in mirroring mirror output, puts it in use, in
+    // place of the first of fronts that mirrors it or is gone, and brings that
+    // one's window to front on it. With none, the screen keeps the new
+    // workspace Hyprland gave it.
+    void takeFront(const QString &output, const QList<Front> &fronts, const QStringList &mirroring,
+                   std::function<void()> then);
+    // Gives the monitors their own settings back, then takes output away:
+    // the pointer where it was on it, as made, monitors -j, had it, and
+    // window, the one last in use there, in front.
+    void unmirror(const QString &output, const QJsonObject &made, const QString &window,
+                  std::optional<QPointF> cursor, std::function<void()> done);
     bool isOwn(const QString &monitor) const;
     void whenIdle(std::function<void()> then);
+    // Then, with what monitors -j all says once ready says so of it, or once
+    // it has been asked looks times; empty when Hyprland can't be asked.
+    void whenMonitors(std::function<bool(const QJsonArray &monitors)> ready,
+                      std::function<void(const QJsonArray &monitors)> then, int looks);
     void eventsArrived();
     void reapply();
 
@@ -71,6 +95,9 @@ private:
     // Hyprland 0.57 and later take Lua (eval); those before, keywords.
     bool m_lua = true;
     QList<Screen> m_screens;
+    // How many screens are going, and what waits for them to.
+    int m_removing = 0;
+    QList<std::function<void()>> m_whenRemoved;
     // The made screen this computer's monitors mirror, and those monitors
     // as Hyprland described them before, the one in use first.
     QString m_mirrored;

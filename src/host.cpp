@@ -2,6 +2,7 @@
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QHostAddress>
 #include <QSocketNotifier>
 #include <QTimer>
@@ -31,12 +32,27 @@ void stopSignal(int) {
     [[maybe_unused]] const ssize_t put = write(stopPipe[1], &byte, 1);
 }
 
-// Hyprland answers in milliseconds, and shows a new screen in a frame or two.
+// Hyprland answers in milliseconds, and shows a new screen, or applies a
+// monitor's rule, in a frame or two.
 constexpr int kHyprlandLimitMs = 5000;
 constexpr int kShowLimitMs = 5000;
 
 void say(const QString &line) {
     std::fprintf(stderr, "%s\n", qPrintable(line));
+}
+
+// Runs events until the work started says it has finished, for ms at most.
+void waitFor(int ms, const std::function<void(std::function<void()> finished)> &work) {
+    auto loop = std::make_shared<QEventLoop>();
+    auto finished = std::make_shared<bool>(false);
+    work([loop, finished] {
+        *finished = true;
+        loop->quit();
+    });
+    if (*finished)
+        return;
+    QTimer::singleShot(ms, loop.get(), &QEventLoop::quit);
+    loop->exec();
 }
 
 // done once the desktop lists output at this size, or with why not once it
@@ -132,11 +148,13 @@ int runHost(const QStringList &arguments) {
     bool makesScreens = false;
     if (hyprland.isAvailable()) {
         QString why = QStringLiteral("Hyprland didn't answer.");
-        screens.start([&](const QString &error) {
-            makesScreens = error.isEmpty();
-            why = error;
+        waitFor(kHyprlandLimitMs, [&](std::function<void()> finished) {
+            screens.start([&makesScreens, &why, finished](const QString &error) {
+                makesScreens = error.isEmpty();
+                why = error;
+                finished();
+            });
         });
-        hyprland.waitForIdle(kHyprlandLimitMs);
         if (!makesScreens)
             say(QStringLiteral("Can't make screens for viewers: %1").arg(why));
     }
@@ -212,7 +230,6 @@ int runHost(const QStringList &arguments) {
             .arg(server->name(), codecs.join(QStringLiteral(" and ")), renderNode));
     const int status = QCoreApplication::exec();
     server.reset();
-    screens.removeAll();
-    hyprland.waitForIdle(kHyprlandLimitMs);
+    waitFor(kHyprlandLimitMs, [&screens](std::function<void()> finished) { screens.removeAll(finished); });
     return status;
 }
