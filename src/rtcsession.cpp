@@ -54,8 +54,6 @@ Negotiated readAnswer(const QString &sdp) {
             const bool active = fields.value(1) != "0";
             if (section == "video" && active)
                 videoTypes = fields.mid(3);
-            else if (section == "audio" && active && fields.size() > 3)
-                result.audioPayloadType = fields[3].toInt();
             continue;
         }
         if (section != "video")
@@ -124,7 +122,7 @@ void RtcSession::post(std::function<void()> call) {
         Qt::QueuedConnection);
 }
 
-QString RtcSession::createOffer(CodecChoice codec, bool audio, QString *error) {
+QString RtcSession::createOffer(CodecChoice codec, QString *error) {
     try {
         rtc::Configuration config;
         config.disableAutoNegotiation = true;
@@ -181,12 +179,6 @@ QString RtcSession::createOffer(CodecChoice codec, bool audio, QString *error) {
         }
         video.addExtMap(rtc::Description::Entry::ExtMap(3, kTransportCcUri));
         m_video = m_pc->addTrack(video);
-
-        if (audio) {
-            rtc::Description::Audio sound("1", rtc::Description::Direction::RecvOnly);
-            sound.addOpusCodec(111, std::string("minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"));
-            m_audio = m_pc->addTrack(sound);
-        }
 
         m_pc->setLocalDescription(rtc::Description::Type::Offer);
         const auto local = m_pc->localDescription();
@@ -259,10 +251,6 @@ void RtcSession::incoming(rtc::message_vector &messages, const rtc::message_call
         if (m_receiver && (packet->payloadType == m_negotiated.videoPayloadType
                            || packet->payloadType == m_negotiated.rtxPayloadType)) {
             m_receiver->receive(*packet, now);
-        } else if (packet->payloadType == m_negotiated.audioPayloadType && m_negotiated.audioPayloadType >= 0) {
-            m_audioPackets++;
-            if (onAudio && packet->payloadSize)
-                onAudio(packet->payload, packet->payloadSize, packet->sequence, packet->timestamp);
         }
     }
     // Everything was handled here; the tracks have nothing left to do.
@@ -332,7 +320,6 @@ void RtcSession::close() {
     m_input.reset();
     m_mouse.reset();
     m_video.reset();
-    m_audio.reset();
     m_pc.reset();
 }
 
@@ -381,7 +368,6 @@ RtcSession::Stats RtcSession::stats() const {
     Stats stats;
     if (m_receiver)
         stats.video = m_receiver->stats();
-    stats.audioPackets = m_audioPackets;
     stats.roundTripMs = m_roundTripMs;
     return stats;
 }

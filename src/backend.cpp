@@ -18,8 +18,8 @@
 
 namespace {
 
-constexpr int kTailnetPort = 7443;
-constexpr int kDirectPort = 7444;
+// Where tailview host listens. WireGuard encrypts the tailnet, so plain HTTP.
+constexpr int kHostPort = 7450;
 // A peer that runs no host answers at once or never; this is "never".
 constexpr int kProbeTimeoutMs = 2500;
 
@@ -105,17 +105,17 @@ QString Backend::state() const {
     return QStringLiteral("idle");
 }
 
-QUrl Backend::hostUrl(const QString &address, bool direct) {
+QUrl Backend::hostUrl(const QString &address) {
     QString text = address.trimmed();
     if (text.isEmpty() || text.contains(' '))
         return {};
     if (!text.contains("://"))
-        text.prepend(direct ? "http://" : "https://");
+        text.prepend("http://");
     QUrl url(text, QUrl::StrictMode);
-    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "http" && url.scheme() != "https"))
+    if (!url.isValid() || url.host().isEmpty() || url.scheme() != "http")
         return {};
     if (url.port() < 0)
-        url.setPort(url.scheme() == "https" ? kTailnetPort : kDirectPort);
+        url.setPort(kHostPort);
     url.setPath({});
     url.setQuery(QString());
     url.setFragment(QString());
@@ -141,7 +141,6 @@ void Backend::loadManualHosts() {
         HostEntry host;
         host.name = url.host();
         host.url = url;
-        host.token = settings.value("token").toString();
         host.manual = true;
         m_hosts.append(host);
     }
@@ -150,24 +149,17 @@ void Backend::loadManualHosts() {
 
 void Backend::saveManualHosts() {
     QDir().mkpath(QFileInfo(m_settingsFile).absolutePath());
-    {
-        QSettings settings(m_settingsFile, QSettings::IniFormat);
-        settings.beginWriteArray("hosts");
-        int i = 0;
-        for (const HostEntry &host : std::as_const(m_hosts)) {
-            if (!host.manual)
-                continue;
-            settings.setArrayIndex(i++);
-            settings.setValue("url", host.url.toString());
-            if (host.token.isEmpty())
-                settings.remove("token");
-            else
-                settings.setValue("token", host.token);
-        }
-        settings.endArray();
+    QSettings settings(m_settingsFile, QSettings::IniFormat);
+    settings.remove("hosts");
+    settings.beginWriteArray("hosts");
+    int i = 0;
+    for (const HostEntry &host : std::as_const(m_hosts)) {
+        if (!host.manual)
+            continue;
+        settings.setArrayIndex(i++);
+        settings.setValue("url", host.url.toString());
     }
-    // A token opens the host's screen; only its owner reads it.
-    QFile::setPermissions(m_settingsFile, QFile::ReadOwner | QFile::WriteOwner);
+    settings.endArray();
 }
 
 void Backend::refresh() {
@@ -200,15 +192,21 @@ void Backend::readTailnet(const QByteArray &json) {
     const QJsonObject peers = QJsonDocument::fromJson(json).object().value("Peer").toObject();
     for (const QJsonValue &value : peers) {
         const QJsonObject peer = value.toObject();
-        QString name = peer.value("DNSName").toString();
-        if (name.endsWith('.'))
-            name.chop(1);
-        if (!peer.value("Online").toBool() || name.isEmpty())
+        // By its IPv4 address, which needs no MagicDNS to reach.
+        QString address;
+        for (const QJsonValue &ip : peer.value("TailscaleIPs").toArray()) {
+            if (ip.toString().contains('.')) {
+                address = ip.toString();
+                break;
+            }
+        }
+        if (!peer.value("Online").toBool() || address.isEmpty())
             continue;
+        QString name = peer.value("DNSName").toString().section('.', 0, 0);
         QUrl url;
-        url.setScheme("https");
-        url.setHost(name);
-        url.setPort(kTailnetPort);
+        url.setScheme("http");
+        url.setHost(address);
+        url.setPort(kHostPort);
         online.insert(url);
         if (HostEntry *host = entry(url)) {
             if (!host->manual)
@@ -216,7 +214,7 @@ void Backend::readTailnet(const QByteArray &json) {
             continue;
         }
         HostEntry host;
-        host.name = peer.value("HostName").toString(name.section('.', 0, 0));
+        host.name = name.isEmpty() ? peer.value("HostName").toString(address) : name;
         host.url = url;
         m_hosts.append(host);
         probe(url);
@@ -233,22 +231,8 @@ void Backend::probe(const QUrl &url) {
     if (!host)
         return;
     host->pending = true;
-    const auto fetch = [this, url] {
-        hostapi::get(m_network, url, "/api/status", kProbeTimeoutMs, this,
-                     [this, url](const hostapi::Reply &reply) { probed(url, reply); });
-    };
-    if (host->token.isEmpty()) {
-        fetch();
-        return;
-    }
-    // Direct mode: the token buys a cookie, which the offer carries too.
-    hostapi::request(m_network, url, "POST", "/api/auth", {{"token", host->token}}, kProbeTimeoutMs, this,
-                     [this, url, fetch](const hostapi::Reply &reply) {
-                         if (reply.ok())
-                             fetch();
-                         else
-                             probed(url, reply);
-                     });
+    hostapi::get(m_network, url, "/api/status", kProbeTimeoutMs, this,
+                 [this, url](const hostapi::Reply &reply) { probed(url, reply); });
 }
 
 void Backend::probed(const QUrl &url, const hostapi::Reply &reply) {
@@ -268,7 +252,7 @@ void Backend::probed(const QUrl &url, const hostapi::Reply &reply) {
             host->error = tr("The host has no display to show.");
     } else {
         host->displays = {};
-        host->error = reply.ok() ? tr("This isn't a TailRemote host.") : reply.error;
+        host->error = reply.ok() ? tr("This computer isn't sharing its screen.") : reply.error;
     }
     publish();
     updateSearching();
@@ -322,18 +306,16 @@ void Backend::stop() {
     refresh();
 }
 
-bool Backend::addHost(const QString &address, const QString &token) {
-    const QUrl url = hostUrl(address, !token.trimmed().isEmpty());
+bool Backend::addHost(const QString &address) {
+    const QUrl url = hostUrl(address);
     if (!url.isValid())
         return false;
     if (HostEntry *host = entry(url)) {
         host->manual = true;
-        host->token = token.trimmed();
     } else {
         HostEntry added;
         added.name = url.host();
         added.url = url;
-        added.token = token.trimmed();
         added.manual = true;
         m_hosts.append(added);
     }

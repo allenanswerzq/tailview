@@ -13,22 +13,36 @@ endif()
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Network Qml Quick QuickControls2 DBus Multimedia Test)
 find_package(PkgConfig REQUIRED)
-# The decoder links libavcodec itself: a remote screen needs one picture out
-# per frame in, with no queue in between, which the ffmpeg tool can't give.
-pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil)
+# The decoder and encoder link libav themselves: a remote screen needs one
+# picture out per frame in, with no queue in between, which the ffmpeg tool
+# can't give. libavfilter converts and scales a captured screen on the GPU.
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libavfilter libswscale)
 
-# The keyboard-shortcuts-inhibit protocol, so Super chords reach the remote
-# desktop rather than Hyprland while it has the keyboard.
+# The host side: screens captured into GPU buffers (gbm, libdrm), and keys
+# typed through the desktop's own keymap (xkbcommon).
+pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon)
+
+# Wayland protocols. The viewer asks Hyprland to pass Super chords on to the
+# remote desktop (keyboard-shortcuts-inhibit); the host copies its screens
+# (wlr-screencopy into linux-dmabuf buffers) and types and points on them
+# (virtual keyboard and pointer). The wlroots ones live in protocols/.
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
-set(inhibit_xml ${WAYLAND_PROTOCOLS_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml)
-set(inhibit_header ${CMAKE_BINARY_DIR}/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h)
-set(inhibit_code ${CMAKE_BINARY_DIR}/keyboard-shortcuts-inhibit-unstable-v1-protocol.c)
-add_custom_command(OUTPUT ${inhibit_header}
-  COMMAND ${WAYLAND_SCANNER} client-header ${inhibit_xml} ${inhibit_header} DEPENDS ${inhibit_xml})
-add_custom_command(OUTPUT ${inhibit_code}
-  COMMAND ${WAYLAND_SCANNER} private-code ${inhibit_xml} ${inhibit_code} DEPENDS ${inhibit_xml})
+set(protocol_sources)
+foreach(xml
+    ${WAYLAND_PROTOCOLS_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml
+    ${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml
+    ${CMAKE_SOURCE_DIR}/protocols/wlr-screencopy-unstable-v1.xml
+    ${CMAKE_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml
+    ${CMAKE_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml)
+  get_filename_component(protocol ${xml} NAME_WE)
+  set(header ${CMAKE_BINARY_DIR}/${protocol}-client-protocol.h)
+  set(code ${CMAKE_BINARY_DIR}/${protocol}-protocol.c)
+  add_custom_command(OUTPUT ${header} COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${header} DEPENDS ${xml})
+  add_custom_command(OUTPUT ${code} COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${code} DEPENDS ${xml})
+  list(APPEND protocol_sources ${header} ${code})
+endforeach()
 
 # WebRTC without a browser. Arch packages an older libdatachannel than the
 # media handler API this needs, so a pinned copy is built into the binary.
@@ -50,11 +64,11 @@ FetchContent_MakeAvailable(libdatachannel)
 # compiles once and a new file in src/ needs no line here.
 file(GLOB tailview_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM tailview_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
-add_library(tailview_core STATIC ${tailview_sources} ${inhibit_header} ${inhibit_code})
+add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources})
 target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
 target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
-  Qt6::Multimedia PkgConfig::LIBAV PkgConfig::WAYLAND LibDataChannel::LibDataChannelStatic)
+  Qt6::Multimedia PkgConfig::LIBAV PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic)
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 
 add_executable(tailview src/main.cpp src/resources.qrc)

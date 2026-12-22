@@ -2,13 +2,43 @@
 
 ![Tailview listing the displays of three computers on a tailnet](docs/screenshot.png)
 
-Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse. It watches [TailRemote](https://github.com/LewisOrton/tailremote) hosts over Tailscale, the same hosts TailRemote's browser viewer watches, from a 3 MB native app that opens at once, decodes on the GPU, and sends Super shortcuts to the remote desktop while it has the keyboard.
+Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse, over Tailscale. One 3 MB native app does both sides: `tailview` is the viewer, and `tailview host` shares the computer it runs on. Only devices signed in to the same Tailscale account get in, so there are no passwords, tokens, or ports to open.
 
-## Use
+## Share a computer
 
-Open Tailview from the app launcher (Super + Space). It asks `tailscale status` which computers on your tailnet are online and lists each one that answers as a TailRemote host, with its displays, the main one first. Pick a display and press Return.
+Run `tailview host` inside the desktop session of the computer to share. It prints what it shares:
 
-Add a host the tailnet doesn't find, such as one in Direct mode on your local network, with A: its address and the token from its Direct mode settings. Hosts added by hand are kept in `~/.config/tailview/hosts.conf`, which only you can read, because it holds their tokens.
+```
+Sharing DP-1 3840×2160 on port 7450 as studio, in H265 and H264 from /dev/dri/renderD128.
+```
+
+To share from login on, run it as a systemd user service, in `~/.config/systemd/user/tailview-host.service`:
+
+```ini
+[Unit]
+Description=Share this computer's screens with Tailview
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/tailview host
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Then `systemctl --user enable --now tailview-host`.
+
+The host listens on port 7450. For each request it asks `tailscale whois` who is calling, and answers only devices of the account its own computer is signed in to; anyone else, including the local network, gets a 403 saying why. The answer is kept for ten minutes, so a device removed from the account is turned away within ten minutes. `tailview host --help` lists its options: another port, one address to listen on, the name viewers see, and which GPU encodes.
+
+A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API, and the `tailscale` command.
+
+## Watch one
+
+Open Tailview from the app launcher (Super + Space). It asks `tailscale status` which of your computers are online and lists each one sharing its screen, with its displays, the main one first. Pick a display and press Return.
+
+Add a host the tailnet list doesn't show, such as one on another port, with A: its name or address on your tailnet, like `studio` or `http://studio:7460`. Hosts added by hand are kept in `~/.config/tailview/hosts.conf`.
 
 | Key | Does |
 | --- | --- |
@@ -34,45 +64,52 @@ Super chords reach the remote desktop because Tailview asks Hyprland to stop act
 
 ## How it works
 
-Tailview makes the same requests as TailRemote's browser viewer, so a host needs no change for it. Three pieces replace the browser:
+The two sides speak WebRTC. The viewer posts an offer to the host's `/api/offer`, the host answers with a video track and data channels for input, and the picture flows directly between the two computers over Tailscale. `GET /api/status` lists the host's displays and codecs, which is how the viewer finds hosts.
 
-- [libdatachannel](https://github.com/paullouisageneau/libdatachannel) opens the WebRTC connection (ICE, DTLS, and SRTP). Tailview posts its offer to the host's `/api/offer` and sends input on the data channels the browser viewer uses.
-- Tailview's own RTP receiver puts the H.264 or H.265 stream back together. It asks the host to resend lost packets, reports when each packet arrived so the host's encoder can pick its bitrate, and asks for a fresh keyframe after a loss it can't repair, rather than showing a smeared picture.
-- libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one, and hands it to a Qt Quick `VideoOutput`.
+On the host, the screen goes from the compositor to the network without the CPU touching a pixel:
 
-The decoder links libavcodec itself because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
+- The compositor copies each changed frame into a GPU buffer (wlr-screencopy into a dmabuf), with the pointer drawn in.
+- VA-API scales it to fit the viewer's screen, converts it to YUV, and encodes it as H.265 or H.264. Tailview tries the GPU's fixed-function encoder first, which keeps up with a 60 Hz screen where the shader-assisted one does a third of that, and falls back on GPUs without one.
+- When encoding takes longer than a frame, the next copy starts while the current frame encodes.
+- [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
+- Keys arrive as physical key codes and are typed through a virtual keyboard that carries the desktop's own keymap, so the host's layout decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
 
-Keys travel as physical key codes, so the remote computer's keyboard layout decides what they type. Pointer moves go on the fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel.
+On the viewer, Tailview's own RTP receiver puts the stream back together, asks for lost packets again, and asks for a keyframe after a loss it can't repair rather than showing a smeared picture. libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one, and hands it to a Qt Quick `VideoOutput`. Pointer moves go on a fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel.
 
-On a MacBook watching a 4K display over Tailscale, the first picture shows about 250 ms after Return, and each H.265 frame decodes on the GPU in about 5 ms.
+Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
+
+On a MacBook with Intel Iris Plus graphics, the first picture shows 300 to 550 ms after Return, the host encodes a 2560×1600 frame in about 21 ms, and the viewer decodes a 4K H.265 frame in about 5 ms. A host with a Radeon 610M streams 1080p at 30 fps and 4K at about 15 fps.
 
 ## Probe
 
-`tailview probe` watches a display without a window and prints what came through as JSON, to check a host, its codecs, or this computer's decoder:
+`tailview probe` watches a display without a window and prints what came through as JSON, to check a host, its codecs, or this computer's decoder. It can also type and point, to check input:
 
-`~sh
-tailview probe https://studio.example.ts.net:7443 --seconds 5
-tailview probe http://192.168.1.20:7444 --token "$TOKEN" --codec h264 --png /tmp/frame.png
-`~
+```sh
+tailview probe http://studio:7450 --seconds 5
+tailview probe http://studio:7450 --codec h264 --max 1920x1080 --png /tmp/frame.png
+tailview probe http://studio:7450 --point 0.5,0.5 --type 'hello from tailview'
+```
 
 `tailview probe --help` lists its options.
 
 ## Build
 
-On Arch, with `qt6-base qt6-declarative qt6-multimedia qt6-wayland qt6-svg ffmpeg wayland wayland-protocols openssl cmake git` installed:
+On Arch, with `qt6-base qt6-declarative qt6-multimedia qt6-wayland qt6-svg ffmpeg libdrm mesa libxkbcommon wayland wayland-protocols openssl cmake git` installed:
 
-`~sh
+```sh
 bin/build
 bin/test
 cmake --install build --prefix ~/.local
-`~
+```
 
 The last line puts Tailview in the app launcher for your user.
 
 ## Limits
 
-- No sound yet. The host can send it, but Tailview doesn't play it.
-- The TailRemote hosts this was tested against stream their main screen when asked for one of Hyprland's hidden `AGENT-NNN` displays, so those entries show the main screen. That's in the host, not in Tailview.
+- No sound, clipboard, or file transfer.
+- The viewer is this app only; there is no browser or phone viewer.
+- Linux only. Sharing also needs a wlroots desktop such as Hyprland and a VA-API encoder, so a GNOME or KDE computer can watch but can't share.
+- The pointer is part of the picture, so it moves at the picture's pace, one round trip behind your hand.
 
 ## License
 

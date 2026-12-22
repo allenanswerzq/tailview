@@ -12,8 +12,6 @@
 struct HostEntry {
     QString name;
     QUrl url;
-    // A host in Direct mode wants its token; one on the tailnet doesn't.
-    QString token;
     bool manual = false;
     bool pending = true;
     QString error;

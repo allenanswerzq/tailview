@@ -1,8 +1,8 @@
 #pragma once
 
-// TailRemote's HTTP API: the host's status and displays, the WebRTC offer,
-// and the session's end. The host refuses a request that changes something
-// unless its Origin is the host itself, as a page it served would send.
+// A Tailview host's HTTP API: its status and displays, the WebRTC offer, and
+// the session's end. The host answers only devices of its own Tailscale
+// account, so a request carries nothing to prove who sent it.
 
 #include <QJsonObject>
 #include <QString>
@@ -33,8 +33,5 @@ inline void get(QNetworkAccessManager *network, const QUrl &base, const QString 
                 QObject *context, Done done) {
     request(network, base, "GET", path, {}, timeoutMs, context, std::move(done));
 }
-
-// The host's own address as a browser would name it in Origin.
-QByteArray origin(const QUrl &base);
 
 } // namespace hostapi

@@ -28,7 +28,6 @@ public:
         QString display;
         CodecChoice codec = CodecChoice::Auto;
         bool hostHasH265 = true;
-        bool audio = false;
         int fps = 60;
         QSize maxSize;
     };

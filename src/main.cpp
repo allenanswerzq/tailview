@@ -1,5 +1,5 @@
-// tailview — a TailRemote viewer for the desktop: another computer's screen
-// over Tailscale, in a window of its own.
+// tailview — another computer's screen over Tailscale, in a window of its
+// own; and, as tailview host, the side that shares one.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -16,14 +16,25 @@
 #include <cstring>
 
 #include "backend.h"
+#include "host.h"
 #include "probe.h"
 #include "remoteinput.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
-    // A command in the terminal needs no display: start Qt without one.
     const char *command = argc > 1 ? argv[1] : "";
+    // The host has no window: no GUI at all, so it runs as a service.
+    if (!std::strcmp(command, "host")) {
+        QCoreApplication app(argc, argv);
+        app.setApplicationName("tailview");
+        app.setApplicationVersion("0.1.0");
+        QStringList arguments = app.arguments();
+        arguments.removeAt(1);
+        return runHost(arguments);
+    }
+
+    // A command in the terminal needs no display: start Qt without one.
     const bool probe = std::strcmp(command, "probe") == 0;
     if (probe || !std::strcmp(command, "--help") || !std::strcmp(command, "-h") || !std::strcmp(command, "--version"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -40,6 +51,8 @@ int main(int argc, char *argv[]) {
     }
     if (!std::strcmp(command, "--help") || !std::strcmp(command, "-h")) {
         std::printf("usage: tailview            opens the viewer\n"
+                    "       tailview host       shares this computer's screens with your other computers\n"
+                    "                           (tailview host --help for its options)\n"
                     "       tailview probe URL  watches a host's display without a window and prints the numbers\n"
                     "                           (tailview probe --help for its options)\n");
         return 0;

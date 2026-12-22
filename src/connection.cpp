@@ -129,7 +129,7 @@ void Connection::open() {
     });
 
     QString error;
-    const QString offer = rtc->createOffer(m_options.codec, m_options.audio, &error);
+    const QString offer = rtc->createOffer(m_options.codec, &error);
     if (offer.isEmpty()) {
         finish(tr("WebRTC couldn't start: %1").arg(error));
         return;
@@ -138,8 +138,6 @@ void Connection::open() {
         {"sdp", offer},
         {"displayID", m_options.display},
         {"fps", m_options.fps},
-        {"audio", m_options.audio},
-        {"showCursor", false},
         {"clientId", m_clientId},
     };
     switch (m_options.codec) {
@@ -198,18 +196,14 @@ void Connection::hostMessage(const QByteArray &data, bool text) {
         retry({}, false);
         return;
     }
-    if (data == "direction-switched") {
-        finish(tr("The host is now viewing this computer instead."));
-        return;
-    }
     const QJsonObject message = QJsonDocument::fromJson(data).object();
     const QString type = message.value("type").toString();
     if (type == "cursor-shape")
         emit cursorShapeChanged(message.value("cursor").toString());
     else if (type == "cursor-embedded")
         emit cursorEmbeddedChanged(message.value("embedded").toBool());
-    else if (type == "direction-switched")
-        finish(tr("The host is now viewing this computer instead."));
+    else if (type == "ended")
+        finish(message.value("reason").toString());
 }
 
 QString Connection::codecName() const {

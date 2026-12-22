@@ -1,0 +1,459 @@
+#include "screencapture.h"
+
+#include <QSize>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <gbm.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+#include <drm_fourcc.h>
+
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "videoencoder.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
+
+namespace {
+
+int64_t nowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Enough that the compositor never copies into one the encoder still reads.
+constexpr int kSlots = 3;
+// A copy that keeps failing means the screen is gone, or can't be copied.
+constexpr int kMaxFailures = 50;
+
+} // namespace
+
+struct ScreenSource::Private {
+    struct Output {
+        Private *owner = nullptr;
+        uint32_t global = 0;
+        wl_output *output = nullptr;
+        QString connector;
+        int x = 0;
+        int y = 0;
+    };
+    struct Slot {
+        gbm_bo *bo = nullptr;
+        int fd = -1;
+        wl_buffer *buffer = nullptr;
+        uint32_t offset = 0;
+        uint32_t stride = 0;
+        uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+    };
+
+    StreamRequest request;
+    QString renderNode;
+    Sink sink;
+
+    wl_display *display = nullptr;
+    wl_registry *registry = nullptr;
+    zwlr_screencopy_manager_v1 *screencopy = nullptr;
+    uint32_t screencopyVersion = 0;
+    zwp_linux_dmabuf_v1 *dmabuf = nullptr;
+    std::vector<std::unique_ptr<Output>> outputs;
+    Output *target = nullptr;
+
+    int drmFd = -1;
+    gbm_device *gbm = nullptr;
+    std::vector<Slot> buffers;
+    uint32_t slotFormat = 0;
+    QSize slotSize;
+    int nextSlot = 0;
+
+    zwlr_screencopy_frame_v1 *frame = nullptr;
+    bool frameWaitsForDamage = false;
+    bool frameHasDmabuf = false;
+    uint32_t frameFormat = 0;
+    QSize frameSize;
+    bool frameFlipped = false;
+    int frameSlot = -1;
+
+    VideoEncoder encoder;
+    bool encoderFlipped = false;
+    std::vector<uint8_t> encoded;
+
+    std::thread thread;
+    int wake = -1;
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> keyframe{true};
+    bool finished = false;
+    int64_t intervalUs = 16667;
+    int64_t lastFrameUs = 0;
+    int64_t encodeUs = 0;
+    int64_t retryAtUs = 0;
+    int failures = 0;
+
+    // Registry.
+    static void global(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
+        auto *self = static_cast<Private *>(data);
+        const std::string_view kind(interface);
+        if (kind == wl_output_interface.name && version >= 4) {
+            auto output = std::make_unique<Output>();
+            output->owner = self;
+            output->global = name;
+            output->output = static_cast<wl_output *>(wl_registry_bind(registry, name, &wl_output_interface, 4));
+            wl_output_add_listener(output->output, &outputListener, output.get());
+            self->outputs.push_back(std::move(output));
+        } else if (kind == zwlr_screencopy_manager_v1_interface.name) {
+            self->screencopyVersion = std::min(version, 3u);
+            self->screencopy = static_cast<zwlr_screencopy_manager_v1 *>(
+                wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, self->screencopyVersion));
+        } else if (kind == zwp_linux_dmabuf_v1_interface.name && version >= 3) {
+            self->dmabuf = static_cast<zwp_linux_dmabuf_v1 *>(
+                wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3));
+        }
+    }
+    static void globalRemove(void *data, wl_registry *, uint32_t name) {
+        auto *self = static_cast<Private *>(data);
+        if (self->target && self->target->global == name) {
+            // The screen went away under the viewer; it can pick another.
+            self->fail(QStringLiteral("display-configuration-changed"));
+        }
+    }
+    static constexpr wl_registry_listener registryListener = {global, globalRemove};
+
+    // Outputs: only the name and position matter here.
+    static void geometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char *,
+                         const char *, int32_t) {
+        auto *output = static_cast<Output *>(data);
+        output->x = x;
+        output->y = y;
+    }
+    static void mode(void *, wl_output *, uint32_t, int32_t, int32_t, int32_t) {}
+    static void done(void *, wl_output *) {}
+    static void scale(void *, wl_output *, int32_t) {}
+    static void name(void *data, wl_output *, const char *name) {
+        static_cast<Output *>(data)->connector = QString::fromUtf8(name);
+    }
+    static void description(void *, wl_output *, const char *) {}
+    static constexpr wl_output_listener outputListener = {geometry, mode, done, scale, name, description};
+
+    // A copy of one frame.
+    static void buffer(void *, zwlr_screencopy_frame_v1 *, uint32_t, uint32_t, uint32_t, uint32_t) {}
+    static void flags(void *data, zwlr_screencopy_frame_v1 *, uint32_t flags) {
+        static_cast<Private *>(data)->frameFlipped = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
+    }
+    static void ready(void *data, zwlr_screencopy_frame_v1 *, uint32_t, uint32_t, uint32_t) {
+        static_cast<Private *>(data)->copied();
+    }
+    static void failed(void *data, zwlr_screencopy_frame_v1 *) {
+        static_cast<Private *>(data)->copyFailed();
+    }
+    static void damage(void *, zwlr_screencopy_frame_v1 *, uint32_t, uint32_t, uint32_t, uint32_t) {}
+    static void linuxDmabuf(void *data, zwlr_screencopy_frame_v1 *, uint32_t format, uint32_t width, uint32_t height) {
+        auto *self = static_cast<Private *>(data);
+        self->frameHasDmabuf = true;
+        self->frameFormat = format;
+        self->frameSize = QSize(int(width), int(height));
+    }
+    static void bufferDone(void *data, zwlr_screencopy_frame_v1 *) {
+        static_cast<Private *>(data)->copyInto();
+    }
+    static constexpr zwlr_screencopy_frame_v1_listener frameListener = {buffer, flags, ready, failed,
+                                                                         damage, linuxDmabuf, bufferDone};
+
+    void fail(const QString &why) {
+        if (finished)
+            return;
+        finished = true;
+        stopping = true;
+        if (sink.failed)
+            sink.failed(why);
+    }
+
+    void capture() {
+        frameHasDmabuf = false;
+        frameFlipped = false;
+        frame = zwlr_screencopy_manager_v1_capture_output(screencopy, 1, target->output);
+        zwlr_screencopy_frame_v1_add_listener(frame, &frameListener, this);
+    }
+
+    void dropFrame() {
+        if (frame)
+            zwlr_screencopy_frame_v1_destroy(frame);
+        frame = nullptr;
+        frameWaitsForDamage = false;
+    }
+
+    void freeSlots() {
+        for (Slot &slot : buffers) {
+            if (slot.buffer)
+                wl_buffer_destroy(slot.buffer);
+            if (slot.fd >= 0)
+                ::close(slot.fd);
+            if (slot.bo)
+                gbm_bo_destroy(slot.bo);
+        }
+        buffers.clear();
+        slotFormat = 0;
+        slotSize = {};
+    }
+
+    bool makeSlots(uint32_t format, QSize size) {
+        if (!buffers.empty() && slotFormat == format && slotSize == size)
+            return true;
+        freeSlots();
+        for (int i = 0; i < kSlots; ++i) {
+            Slot slot;
+            // Linear, so every VA-API driver can read it as it is.
+            slot.bo = gbm_bo_create(gbm, uint32_t(size.width()), uint32_t(size.height()), format,
+                                    GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+            if (!slot.bo) {
+                freeSlots();
+                return false;
+            }
+            slot.fd = gbm_bo_get_fd(slot.bo);
+            slot.offset = gbm_bo_get_offset(slot.bo, 0);
+            slot.stride = gbm_bo_get_stride(slot.bo);
+            slot.modifier = gbm_bo_get_modifier(slot.bo);
+            zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+            zwp_linux_buffer_params_v1_add(params, slot.fd, 0, slot.offset, slot.stride, uint32_t(slot.modifier >> 32),
+                                           uint32_t(slot.modifier & 0xffffffff));
+            slot.buffer = zwp_linux_buffer_params_v1_create_immed(params, size.width(), size.height(), format, 0);
+            zwp_linux_buffer_params_v1_destroy(params);
+            buffers.push_back(slot);
+        }
+        slotFormat = format;
+        slotSize = size;
+        return true;
+    }
+
+    void copyInto() {
+        if (!frameHasDmabuf) {
+            fail(QStringLiteral("The desktop offers no GPU buffer to copy its screen into."));
+            return;
+        }
+        if (!makeSlots(frameFormat, frameSize)) {
+            fail(QStringLiteral("The GPU can't make a buffer for a %1 × %2 screen.")
+                     .arg(frameSize.width())
+                     .arg(frameSize.height()));
+            return;
+        }
+        frameSlot = nextSlot;
+        nextSlot = (nextSlot + 1) % int(buffers.size());
+        // The first picture, and one the viewer asks for, come at once; the
+        // rest wait for the screen to change.
+        const bool now = keyframe || lastFrameUs == 0;
+        if (now)
+            zwlr_screencopy_frame_v1_copy(frame, buffers[frameSlot].buffer);
+        else
+            zwlr_screencopy_frame_v1_copy_with_damage(frame, buffers[frameSlot].buffer);
+        frameWaitsForDamage = !now;
+    }
+
+    void copyFailed() {
+        dropFrame();
+        if (++failures >= kMaxFailures) {
+            fail(QStringLiteral("The desktop won't copy this screen."));
+            return;
+        }
+        retryAtUs = nowUs() + 100000;
+    }
+
+    void copied() {
+        dropFrame();
+        failures = 0;
+        const int64_t now = nowUs();
+        lastFrameUs = now;
+        // This copy, before the next one starts filling in what describes it.
+        const QSize size = frameSize;
+        const uint32_t format = frameFormat;
+        const bool flipped = frameFlipped;
+        const Slot slot = buffers[frameSlot];
+        // An encode slower than a frame would hold up the next copy: ask for
+        // it first, so the compositor copies while the GPU encodes. The next
+        // copy goes into another buffer.
+        if (encodeUs >= intervalUs && !stopping) {
+            capture();
+            wl_display_flush(display);
+        }
+        if (!encoder.isOpen() || encoder.sourceSize() != size || encoderFlipped != flipped) {
+            VideoEncoder::Settings settings;
+            settings.codec = request.codec;
+            settings.fps = request.fps;
+            settings.maxSize = request.maxSize;
+            QString error;
+            if (!encoder.openHardware(settings, renderNode, format, size, flipped, &error)) {
+                fail(error);
+                return;
+            }
+            encoderFlipped = flipped;
+            keyframe = true;
+        }
+        VideoEncoder::Dmabuf picture;
+        picture.fd = slot.fd;
+        picture.format = format;
+        picture.modifier = slot.modifier;
+        picture.offset = slot.offset;
+        picture.stride = slot.stride;
+        picture.size = size;
+        const bool key = keyframe.exchange(false);
+        bool wasKey = false;
+        encoded.clear();
+        if (!encoder.encode(picture, key, now, encoded, &wasKey)) {
+            fail(encoder.lastError());
+            return;
+        }
+        // How long encoding takes, smoothed.
+        const int64_t took = nowUs() - now;
+        encodeUs = encodeUs ? (encodeUs * 7 + took) / 8 : took;
+        if (key && !wasKey)
+            keyframe = true;
+        if (!encoded.empty() && sink.frame)
+            sink.frame(encoded.data(), encoded.size(), wasKey);
+    }
+
+    void run() {
+        pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {wake, POLLIN, 0}};
+        while (!stopping) {
+            const int64_t now = nowUs();
+            const int64_t due = std::max(lastFrameUs + intervalUs, retryAtUs);
+            if (!frame && (now >= due || lastFrameUs == 0))
+                capture();
+            while (wl_display_prepare_read(display) != 0)
+                wl_display_dispatch_pending(display);
+            if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+                wl_display_cancel_read(display);
+                fail(QStringLiteral("The desktop went away."));
+                break;
+            }
+            const int timeout = frame ? -1 : int(std::max<int64_t>(0, (due - nowUs()) / 1000 + 1));
+            fds[0].revents = fds[1].revents = 0;
+            const int ready = poll(fds, 2, timeout);
+            if (ready > 0 && (fds[0].revents & POLLIN)) {
+                if (wl_display_read_events(display) < 0) {
+                    fail(QStringLiteral("The desktop went away."));
+                    break;
+                }
+            } else {
+                wl_display_cancel_read(display);
+            }
+            if ((fds[0].revents & (POLLERR | POLLHUP)) || wl_display_dispatch_pending(display) < 0) {
+                fail(QStringLiteral("The desktop went away."));
+                break;
+            }
+            if (fds[1].revents & POLLIN) {
+                uint64_t count;
+                [[maybe_unused]] const ssize_t got = read(wake, &count, sizeof count);
+                // A copy waiting for the screen to change won't do for a
+                // keyframe the viewer is waiting on: copy it now.
+                if (keyframe && frame && frameWaitsForDamage) {
+                    dropFrame();
+                    lastFrameUs = 0;
+                }
+            }
+        }
+        dropFrame();
+        wl_display_flush(display);
+    }
+
+    void release() {
+        encoder.close();
+        dropFrame();
+        freeSlots();
+        if (screencopy)
+            zwlr_screencopy_manager_v1_destroy(screencopy);
+        if (dmabuf)
+            zwp_linux_dmabuf_v1_destroy(dmabuf);
+        for (auto &output : outputs)
+            wl_output_release(output->output);
+        outputs.clear();
+        if (registry)
+            wl_registry_destroy(registry);
+        if (display)
+            wl_display_disconnect(display);
+        screencopy = nullptr;
+        dmabuf = nullptr;
+        registry = nullptr;
+        display = nullptr;
+        target = nullptr;
+        if (gbm)
+            gbm_device_destroy(gbm);
+        gbm = nullptr;
+        if (drmFd >= 0)
+            ::close(drmFd);
+        drmFd = -1;
+        if (wake >= 0)
+            ::close(wake);
+        wake = -1;
+    }
+};
+
+ScreenSource::ScreenSource(const StreamRequest &request, const QString &renderNode)
+    : d(std::make_unique<Private>()) {
+    d->request = request;
+    d->renderNode = renderNode;
+    d->intervalUs = 1000000 / std::clamp(request.fps, 1, 240);
+}
+
+ScreenSource::~ScreenSource() {
+    stop();
+}
+
+bool ScreenSource::start(Sink sink, QString *error) {
+    const auto fail = [&](const QString &why) {
+        if (error)
+            *error = why;
+        d->release();
+        return false;
+    };
+    d->sink = std::move(sink);
+    d->display = wl_display_connect(nullptr);
+    if (!d->display)
+        return fail(QStringLiteral("Can't reach the desktop: no Wayland compositor answers."));
+    d->registry = wl_display_get_registry(d->display);
+    wl_registry_add_listener(d->registry, &Private::registryListener, d.get());
+    // Once for the globals, once for the outputs' names.
+    wl_display_roundtrip(d->display);
+    wl_display_roundtrip(d->display);
+    if (!d->screencopy || d->screencopyVersion < 3)
+        return fail(QStringLiteral("The desktop can't copy its screens (it lacks wlr-screencopy version 3)."));
+    if (!d->dmabuf)
+        return fail(QStringLiteral("The desktop can't share GPU buffers (it lacks linux-dmabuf)."));
+    for (const auto &output : d->outputs) {
+        if (d->request.display.isEmpty() ? (output->x == 0 && output->y == 0) : output->connector == d->request.display)
+            d->target = output.get();
+    }
+    if (!d->target && d->request.display.isEmpty() && !d->outputs.empty())
+        d->target = d->outputs.front().get();
+    if (!d->target)
+        return fail(QStringLiteral("There is no display named %1 here.").arg(d->request.display));
+    d->drmFd = ::open(d->renderNode.toUtf8().constData(), O_RDWR | O_CLOEXEC);
+    if (d->drmFd < 0 || !(d->gbm = gbm_create_device(d->drmFd)))
+        return fail(QStringLiteral("Can't open the GPU at %1.").arg(d->renderNode));
+    d->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    d->thread = std::thread([this] { d->run(); });
+    return true;
+}
+
+void ScreenSource::requestKeyframe() {
+    d->keyframe = true;
+    if (d->wake >= 0) {
+        const uint64_t one = 1;
+        [[maybe_unused]] const ssize_t put = write(d->wake, &one, sizeof one);
+    }
+}
+
+void ScreenSource::stop() {
+    if (d->thread.joinable()) {
+        d->stopping = true;
+        const uint64_t one = 1;
+        [[maybe_unused]] const ssize_t put = write(d->wake, &one, sizeof one);
+        d->thread.join();
+    }
+    d->sink = {};
+    d->release();
+}

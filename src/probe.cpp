@@ -15,6 +15,7 @@
 
 #include "connection.h"
 #include "hostapi.h"
+#include "protocol.h"
 #include "videodecoder.h"
 
 namespace {
@@ -25,35 +26,79 @@ void printLine(const QByteArray &line, FILE *to = stdout) {
     fflush(to);
 }
 
+// The key presses that type text on a US layout, or nothing for a character
+// that layout has no key for.
+QList<QByteArray> keysFor(const QString &text) {
+    struct Key {
+        QByteArray code;
+        bool shift;
+    };
+    const auto keyFor = [](QChar c) -> std::optional<Key> {
+        const char16_t u = c.unicode();
+        if (u >= 'a' && u <= 'z')
+            return Key{"Key" + QByteArray(1, char(u - 32)), false};
+        if (u >= 'A' && u <= 'Z')
+            return Key{"Key" + QByteArray(1, char(u)), true};
+        if (u >= '0' && u <= '9')
+            return Key{"Digit" + QByteArray(1, char(u)), false};
+        switch (u) {
+        case ' ': return Key{"Space", false};
+        case '\n': return Key{"Enter", false};
+        case '\t': return Key{"Tab", false};
+        case '!': return Key{"Digit1", true};
+        case '@': return Key{"Digit2", true};
+        case '-': return Key{"Minus", false};
+        case '_': return Key{"Minus", true};
+        case '.': return Key{"Period", false};
+        case ',': return Key{"Comma", false};
+        case '/': return Key{"Slash", false};
+        case '?': return Key{"Slash", true};
+        case ';': return Key{"Semicolon", false};
+        case ':': return Key{"Semicolon", true};
+        default: return std::nullopt;
+        }
+    };
+    QList<QByteArray> messages;
+    for (const QChar c : text) {
+        const std::optional<Key> key = keyFor(c);
+        if (!key)
+            return {};
+        const uint8_t modifiers = key->shift ? protocol::Shift : 0;
+        if (key->shift)
+            messages << protocol::key(true, "ShiftLeft", modifiers);
+        messages << protocol::key(true, key->code, modifiers) << protocol::key(false, key->code, modifiers);
+        if (key->shift)
+            messages << protocol::key(false, "ShiftLeft", 0);
+    }
+    return messages;
+}
+
 } // namespace
 
 int runProbe(const QStringList &arguments) {
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        "Watches one display of a TailRemote host without a window and prints what came through as JSON.");
+        "Watches one display of a Tailview host without a window and prints what came through as JSON.");
     parser.addPositionalArgument("probe", "The command.");
-    parser.addPositionalArgument("url", "The host, like https://name.tailnet.ts.net:7443.");
+    parser.addPositionalArgument("url", "The host, like http://name:7450.");
     const QCommandLineOption displayOption({"d", "display"}, "The display's id; the primary one when left out.", "id");
     const QCommandLineOption secondsOption({"s", "seconds"}, "How long to watch once a picture comes.", "n", "5");
     const QCommandLineOption codecOption("codec", "auto, h264 or h265.", "name", "auto");
-    const QCommandLineOption tokenOption("token", "The token of a host in Direct mode (or TAILVIEW_TOKEN).", "token");
     const QCommandLineOption pngOption("png", "Saves the last picture to this file.", "file");
-    const QCommandLineOption audioOption("audio", "Asks for the sound too.");
     const QCommandLineOption maxOption("max", "The largest picture to ask for, like 1920x1080.", "WxH");
-    parser.addOptions({displayOption, secondsOption, codecOption, tokenOption, pngOption, audioOption, maxOption});
+    const QCommandLineOption typeOption("type", "Types this text on the host, as a US keyboard would.", "text");
+    const QCommandLineOption pointOption("point", "Moves the host's pointer here, fractions like 0.5,0.5.", "x,y");
+    parser.addOptions({displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption});
     parser.addHelpOption();
     parser.process(arguments);
 
     const QStringList positional = parser.positionalArguments();
     const QUrl host = QUrl::fromUserInput(positional.value(1));
     if (positional.size() != 2 || !host.isValid() || host.host().isEmpty()) {
-        printLine("usage: tailview probe <url> [--display ID] [--seconds N] [--codec auto|h264|h265] [--png FILE]",
+        printLine("usage: tailview probe <url> [--display ID] [--seconds N] [--codec auto|h264|h265] [--png FILE] [--type TEXT] [--point X,Y]",
                   stderr);
         return 2;
     }
-    QString token = parser.value(tokenOption);
-    if (token.isEmpty())
-        token = qEnvironmentVariable("TAILVIEW_TOKEN");
     const int seconds = qBound(1, parser.value(secondsOption).toInt(), 600);
     const QString codecName = parser.value(codecOption).toLower();
     CodecChoice codec = CodecChoice::Auto;
@@ -71,6 +116,28 @@ int runProbe(const QStringList &arguments) {
         maxSize = QSize(parts.value(0).toInt(), parts.value(1).toInt());
     }
 
+    QList<QByteArray> input;
+    if (parser.isSet(pointOption)) {
+        const QStringList parts = parser.value(pointOption).split(',');
+        bool xOk = false;
+        bool yOk = false;
+        const double x = parts.value(0).toDouble(&xOk);
+        const double y = parts.value(1).toDouble(&yOk);
+        if (parts.size() != 2 || !xOk || !yOk || x < 0 || x > 1 || y < 0 || y > 1) {
+            printLine("tailview: --point is two fractions, like 0.5,0.5", stderr);
+            return 2;
+        }
+        input << protocol::pointerMove(x, y, 0, 1);
+    }
+    if (parser.isSet(typeOption)) {
+        const QList<QByteArray> keys = keysFor(parser.value(typeOption));
+        if (keys.isEmpty()) {
+            printLine("tailview: --type takes letters, digits, spaces, new lines and !@-_.,/?;:", stderr);
+            return 2;
+        }
+        input << keys;
+    }
+
     QNetworkAccessManager network;
     VideoDecoder decoder;
     Connection connection(&network, &decoder);
@@ -80,6 +147,11 @@ int runProbe(const QStringList &arguments) {
     giveUp.setSingleShot(true);
     QTimer watch;
     watch.setSingleShot(true);
+    // Sends the input one message at a time once the host is listening.
+    QTimer typer;
+    typer.setInterval(15);
+    bool hostListens = false;
+    int sent = 0;
 
     QJsonObject result{{"host", host.toString()}};
     qint64 firstPictureMs = -1;
@@ -94,6 +166,7 @@ int runProbe(const QStringList &arguments) {
         done = true;
         giveUp.stop();
         watch.stop();
+        typer.stop();
         const VideoDecoder::Stats decoded = decoder.stats();
         RtcSession::Stats session;
         if (connection.session())
@@ -114,12 +187,13 @@ int runProbe(const QStringList &arguments) {
         result["recovered"] = qint64(session.video.recovered);
         result["lost"] = qint64(session.video.lost);
         result["keyframeRequests"] = qint64(session.video.keyframeRequests);
-        result["audioPackets"] = qint64(session.audioPackets);
         result["rttMs"] = session.roundTripMs;
         if (watched > 0.5) {
             result["fps"] = qRound((decoded.decoded - decodedAtStart.decoded) / watched * 10) / 10.0;
             result["mbps"] = qRound((session.video.bytes - receivedAtStart.bytes) * 8 / watched / 1e4) / 100.0;
         }
+        if (!input.isEmpty())
+            result["inputSent"] = QString("%1/%2").arg(sent).arg(input.size());
         if (!error.isEmpty())
             result["error"] = error;
         const QString png = parser.value(pngOption);
@@ -141,6 +215,21 @@ int runProbe(const QStringList &arguments) {
         if (connection.state() == Connection::State::Reconnecting)
             result["reconnects"] = result.value("reconnects").toInt() + 1;
     });
+    const auto startTyping = [&] {
+        if (hostListens && firstPictureMs >= 0 && sent < input.size() && !typer.isActive())
+            typer.start();
+    };
+    QObject::connect(&typer, &QTimer::timeout, qApp, [&] {
+        // A message the channel won't take yet goes again on the next tick.
+        if (sent < input.size() && connection.sendInput(input.at(sent)))
+            ++sent;
+        if (sent >= input.size())
+            typer.stop();
+    });
+    QObject::connect(&connection, &Connection::cursorEmbeddedChanged, qApp, [&](bool) {
+        hostListens = true;
+        startTyping();
+    });
     QObject::connect(&decoder, &VideoDecoder::picture, qApp, [&](const QSize &) {
         if (firstPictureMs >= 0 || done)
             return;
@@ -150,6 +239,7 @@ int runProbe(const QStringList &arguments) {
             receivedAtStart = connection.session()->stats().video;
         giveUp.stop();
         watch.start(seconds * 1000);
+        startTyping();
     });
 
     const auto start = [&](const QJsonObject &status) {
@@ -171,32 +261,19 @@ int runProbe(const QStringList &arguments) {
         options.display = chosen.value("id").toString();
         options.codec = codec;
         options.hostHasH265 = status.value("codecs").toArray().contains(QJsonValue("H265"));
-        options.audio = parser.isSet(audioOption);
         options.maxSize = maxSize;
         giveUp.start(25000);
         connection.start(host, options);
     };
 
-    std::function<void(bool)> fetchStatus = [&](bool mayAuthenticate) {
-        hostapi::get(&network, host, "/api/status", 6000, qApp, [&, mayAuthenticate](const hostapi::Reply &reply) {
-            if (reply.status == 401 && mayAuthenticate && !token.isEmpty()) {
-                hostapi::request(&network, host, "POST", "/api/auth", {{"token", token}}, 6000, qApp,
-                                 [&](const hostapi::Reply &auth) {
-                                     if (!auth.ok())
-                                         finish("The host refused the token: " + auth.error);
-                                     else
-                                         fetchStatus(false);
-                                 });
-                return;
-            }
-            if (!reply.ok()) {
+    QTimer::singleShot(0, qApp, [&] {
+        hostapi::get(&network, host, "/api/status", 6000, qApp, [&](const hostapi::Reply &reply) {
+            if (!reply.ok())
                 finish(reply.error);
-                return;
-            }
-            start(reply.body);
+            else
+                start(reply.body);
         });
-    };
-    QTimer::singleShot(0, qApp, [&] { fetchStatus(true); });
+    });
 
     QCoreApplication::exec();
     return exitCode;

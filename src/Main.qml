@@ -260,8 +260,8 @@ ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: theme.colors.muted
-                    text: backend.searching ? qsTr("Looking for TailRemote hosts on your tailnet…")
-                                            : qsTr("No TailRemote host answered on your tailnet. Press A to add one by its address.")
+                    text: backend.searching ? qsTr("Looking for computers on your tailnet…")
+                                            : qsTr("No computer on your tailnet is sharing its screen. Press A to add one by its name.")
                 }
             }
         }
@@ -408,14 +408,13 @@ ApplicationWindow {
 
         property bool invalid: false
         function add() {
-            if (backend.addHost(address.text, token.text))
+            if (backend.addHost(address.text))
                 close()
             else
                 invalid = true
         }
         onOpened: {
             address.text = ""
-            token.text = ""
             invalid = false
             address.forceActiveFocus()
         }
@@ -436,7 +435,7 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Its name on your tailnet. A host in Direct mode needs its address on the network and its token.")
+                text: qsTr("Its name or address on your tailnet.")
                 color: theme.colors.muted
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -449,15 +448,6 @@ ApplicationWindow {
                 Material.roundedScale: theme.radius
                 onAccepted: adding.add()
                 onTextEdited: adding.invalid = false
-            }
-            TextField {
-                id: token
-                objectName: "token"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Token, for Direct mode")
-                echoMode: TextInput.Password
-                Material.roundedScale: theme.radius
-                onAccepted: adding.add()
             }
             Label {
                 Layout.fillWidth: true

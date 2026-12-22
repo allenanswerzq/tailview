@@ -30,53 +30,20 @@ void putF32(QByteArray &out, int offset, float value) {
     putU32(out, offset, bits);
 }
 
-} // namespace
-
-QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence) {
-    QByteArray out(10, '\0');
-    out[0] = char(0x01);
-    out[1] = char(modifiers);
-    putU16(out, 2, position(x));
-    putU16(out, 4, position(y));
-    putU32(out, 6, sequence);
-    return out;
+double readPosition(const QByteArray &in, int offset) {
+    return qFromLittleEndian<uint16_t>(reinterpret_cast<const uchar *>(in.constData() + offset)) / 65535.0;
 }
 
-QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence) {
-    QByteArray out(11, '\0');
-    out[0] = char(down ? 0x02 : 0x03);
-    out[1] = char(modifiers);
-    out[2] = char(button);
-    putU16(out, 3, position(x));
-    putU16(out, 5, position(y));
-    putU32(out, 7, sequence);
-    return out;
+float readF32(const QByteArray &in, int offset) {
+    const uint32_t bits = qFromLittleEndian<uint32_t>(reinterpret_cast<const uchar *>(in.constData() + offset));
+    float value;
+    std::memcpy(&value, &bits, sizeof value);
+    return value;
 }
 
-QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers) {
-    QByteArray out(15, '\0');
-    out[0] = char(0x04);
-    out[1] = char(modifiers);
-    out[2] = char(1 | 2); // pixel deltas, with a position
-    putU16(out, 3, position(x));
-    putU16(out, 5, position(y));
-    putF32(out, 7, dx);
-    putF32(out, 11, dy);
-    return out;
-}
-
-QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat) {
-    const QByteArray name = code.left(255);
-    QByteArray out(4, '\0');
-    out[0] = char(down ? 0x05 : 0x06);
-    out[1] = char(modifiers);
-    out[2] = char(repeat ? 1 : 0);
-    out[3] = char(name.size());
-    return out + name;
-}
-
-QByteArray domCode(quint32 evdev) {
-    // The inverse of the host's dom_code_to_evdev (linux/src/tr_input_keyboard.c).
+const QHash<quint32, QByteArray> &evdevToDom() {
+    // Linux key codes and the names browsers give the same keys (KeyboardEvent.code),
+    // so a key leaves one keyboard and lands on the other as the same key.
     static const QHash<quint32, QByteArray> codes = [] {
         QHash<quint32, QByteArray> table;
         const int letters[26] = {30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
@@ -113,7 +80,121 @@ QByteArray domCode(quint32 evdev) {
             table.insert(code, name);
         return table;
     }();
-    return codes.value(evdev);
+    return codes;
+}
+
+} // namespace
+
+QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence) {
+    QByteArray out(10, '\0');
+    out[0] = char(0x01);
+    out[1] = char(modifiers);
+    putU16(out, 2, position(x));
+    putU16(out, 4, position(y));
+    putU32(out, 6, sequence);
+    return out;
+}
+
+QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence) {
+    QByteArray out(11, '\0');
+    out[0] = char(down ? 0x02 : 0x03);
+    out[1] = char(modifiers);
+    out[2] = char(button);
+    putU16(out, 3, position(x));
+    putU16(out, 5, position(y));
+    putU32(out, 7, sequence);
+    return out;
+}
+
+QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool notches) {
+    QByteArray out(15, '\0');
+    out[0] = char(0x04);
+    out[1] = char(modifiers);
+    out[2] = char(WheelPixels | WheelHasPosition | (notches ? WheelNotches : 0));
+    putU16(out, 3, position(x));
+    putU16(out, 5, position(y));
+    putF32(out, 7, dx);
+    putF32(out, 11, dy);
+    return out;
+}
+
+QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat) {
+    const QByteArray name = code.left(255);
+    QByteArray out(4, '\0');
+    out[0] = char(down ? 0x05 : 0x06);
+    out[1] = char(modifiers);
+    out[2] = char(repeat ? 1 : 0);
+    out[3] = char(name.size());
+    return out + name;
+}
+
+std::optional<InputEvent> parse(const QByteArray &message) {
+    if (message.isEmpty())
+        return std::nullopt;
+    InputEvent event;
+    const uint8_t type = uint8_t(message[0]);
+    switch (type) {
+    case 0x01:
+        if (message.size() < 6)
+            return std::nullopt;
+        event.type = InputEvent::Type::Move;
+        event.x = readPosition(message, 2);
+        event.y = readPosition(message, 4);
+        return event;
+    case 0x02:
+    case 0x03:
+        if (message.size() < 7)
+            return std::nullopt;
+        event.type = type == 0x02 ? InputEvent::Type::ButtonDown : InputEvent::Type::ButtonUp;
+        event.button = uint8_t(message[2]);
+        event.x = readPosition(message, 3);
+        event.y = readPosition(message, 5);
+        return event;
+    case 0x04: {
+        if (message.size() < 15)
+            return std::nullopt;
+        const uint8_t flags = uint8_t(message[2]);
+        event.type = InputEvent::Type::Wheel;
+        event.hasPosition = flags & WheelHasPosition;
+        event.notches = flags & WheelNotches;
+        event.x = readPosition(message, 3);
+        event.y = readPosition(message, 5);
+        event.dx = readF32(message, 7);
+        event.dy = readF32(message, 11);
+        if (!std::isfinite(event.dx) || !std::isfinite(event.dy))
+            return std::nullopt;
+        return event;
+    }
+    case 0x05:
+    case 0x06: {
+        if (message.size() < 4)
+            return std::nullopt;
+        const int length = uint8_t(message[3]);
+        if (message.size() < 4 + length)
+            return std::nullopt;
+        event.type = type == 0x05 ? InputEvent::Type::KeyDown : InputEvent::Type::KeyUp;
+        event.repeat = message[2] != 0;
+        event.code = message.mid(4, length);
+        return event;
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+QByteArray domCode(quint32 evdev) {
+    return evdevToDom().value(evdev);
+}
+
+quint32 evdevCode(const QByteArray &code) {
+    static const QHash<QByteArray, quint32> codes = [] {
+        QHash<QByteArray, quint32> table;
+        const QHash<quint32, QByteArray> &forward = evdevToDom();
+        for (auto it = forward.begin(); it != forward.end(); ++it)
+            table.insert(it.value(), it.key());
+        return table;
+    }();
+    return codes.value(code);
 }
 
 uint8_t modifierFor(const QByteArray &code) {

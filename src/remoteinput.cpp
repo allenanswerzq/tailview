@@ -297,13 +297,16 @@ void RemoteInput::wheelEvent(QWheelEvent *event) {
     }
     event->accept();
     // The host takes the DOM's direction: positive scrolls down and right.
+    // A touchpad gives pixels; a mouse wheel gives notches, which the host
+    // turns back into notches so the apps there scroll a notch's worth.
     QPointF delta = -QPointF(event->pixelDelta());
-    if (delta.isNull())
+    const bool notches = delta.isNull();
+    if (notches)
         delta = -QPointF(event->angleDelta()) / 120.0 * kPixelsPerNotch;
     if (delta.isNull())
         return;
     const QPointF at = remote(event->position());
-    send(protocol::wheel(at.x(), at.y(), float(delta.x()), float(delta.y()), modifiers()));
+    send(protocol::wheel(at.x(), at.y(), float(delta.x()), float(delta.y()), modifiers(), notches));
 }
 
 void RemoteInput::focusOutEvent(QFocusEvent *event) {

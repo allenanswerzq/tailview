@@ -15,15 +15,26 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
+#include <QImage>
+#include <QNetworkAccessManager>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include "backend.h"
+#include "connection.h"
+#include "hostserver.h"
+#include "hostsession.h"
 #include "protocol.h"
 #include "remoteinput.h"
 #include "rtcsession.h"
 #include "rtp.h"
 #include "transportfeedback.h"
+#include "videodecoder.h"
+#include "videoencoder.h"
 #include "videoreceiver.h"
 #include "theme.h"
 #include "translator.h"
@@ -195,80 +206,112 @@ QByteArray bytes(const std::vector<uint8_t> &data) {
     return QByteArray(reinterpret_cast<const char *>(data.data()), qsizetype(data.size()));
 }
 
-// A TailRemote host in Direct mode, as far as its HTTP goes: a token buys a
-// cookie, and the cookie buys the status.
-class FakeHost : public QObject {
+// A screen for the host to share in the tests: a picture that changes color
+// thirty times a second, encoded by x264 or x265 as the GPU would.
+class PatternSource : public VideoSource {
 public:
-    struct Request {
-        QByteArray method, path, origin, cookie, body;
-    };
-    QList<Request> requests;
+    explicit PatternSource(const StreamRequest &request) : m_request(request) {}
+    ~PatternSource() override { stop(); }
 
-    FakeHost() {
-        m_server.listen(QHostAddress::LocalHost);
-        connect(&m_server, &QTcpServer::newConnection, this, [this] {
-            while (QTcpSocket *socket = m_server.nextPendingConnection())
-                serve(socket);
-        });
+    bool start(Sink sink, QString *error) override {
+        VideoEncoder::Settings settings;
+        settings.codec = m_request.codec;
+        settings.fps = 30;
+        if (!m_encoder.openSoftware(settings, QSize(320, 240), error))
+            return false;
+        m_sink = std::move(sink);
+        m_thread = std::thread([this] { run(); });
+        return true;
     }
-    quint16 port() const { return m_server.serverPort(); }
+    void requestKeyframe() override { m_keyframe = true; }
+    void stop() override {
+        m_stopping = true;
+        if (m_thread.joinable())
+            m_thread.join();
+    }
 
 private:
-    void serve(QTcpSocket *socket) {
-        auto buffer = std::make_shared<QByteArray>();
-        connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
-            *buffer += socket->readAll();
-            const qsizetype end = buffer->indexOf("\r\n\r\n");
-            if (end < 0)
-                return;
-            Request request;
-            qsizetype length = 0;
-            const QList<QByteArray> lines = buffer->left(end).split('\n');
-            const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
-            request.method = first.value(0);
-            request.path = first.value(1);
-            for (const QByteArray &line : lines.mid(1)) {
-                const qsizetype colon = line.indexOf(':');
-                const QByteArray name = line.left(colon).trimmed().toLower();
-                const QByteArray value = line.mid(colon + 1).trimmed();
-                if (name == "origin")
-                    request.origin = value;
-                else if (name == "cookie")
-                    request.cookie = value;
-                else if (name == "content-length")
-                    length = value.toLongLong();
-            }
-            if (buffer->size() < end + 4 + length)
-                return;
-            request.body = buffer->mid(end + 4, length);
-            requests << request;
-
-            QByteArray status = "200 OK", body = "{}", extra;
-            if (request.path == "/api/auth") {
-                if (QJsonDocument::fromJson(request.body).object().value("token").toString() == "secret") {
-                    extra = "Set-Cookie: tr_auth=ok; Path=/; HttpOnly\r\n";
-                } else {
-                    status = "401 Unauthorized";
-                    body = R"({"error":"Wrong token."})";
-                }
-            } else if (request.path == "/api/status" && request.cookie.contains("tr_auth=ok")) {
-                body = R"({"name":"Den","codecs":["H265","H264"],"displays":[
-                    {"id":"AGENT-001","name":"AGENT-001","pixelWidth":1280,"pixelHeight":800,"refreshRate":60,"primary":false},
-                    {"id":"eDP-1","name":"Color LCD","pixelWidth":2560,"pixelHeight":1600,"refreshRate":60,"primary":true}]})";
-            } else {
-                status = "401 Unauthorized";
-                body = R"({"error":"Sign in first."})";
-            }
-            socket->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
-                          + QByteArray::number(body.size()) + "\r\n" + extra + "\r\n" + body);
-            socket->disconnectFromHost();
-        });
+    void run() {
+        QImage image(320, 240, QImage::Format_RGB32);
+        for (int n = 0; !m_stopping; ++n) {
+            image.fill(QColor::fromHsv(n * 7 % 360, 200, 200));
+            std::vector<uint8_t> out;
+            bool keyframe = false;
+            if (m_encoder.encode(image.constBits(), int(image.bytesPerLine()), m_keyframe.exchange(false) || n == 0,
+                                 n * 33333, out, &keyframe)
+                && !out.empty())
+                m_sink.frame(out.data(), out.size(), keyframe);
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        }
     }
 
-    QTcpServer m_server;
+    StreamRequest m_request;
+    VideoEncoder m_encoder;
+    Sink m_sink;
+    std::thread m_thread;
+    std::atomic<bool> m_stopping{false};
+    std::atomic<bool> m_keyframe{false};
 };
 
+// Where the tests' host puts a viewer's keys and pointer: a list to look at.
+struct Received {
+    QList<protocol::InputEvent> events;
+    int releases = 0;
+};
+class RecordingInput : public InputSink {
+public:
+    explicit RecordingInput(std::shared_ptr<Received> received) : m_received(std::move(received)) {}
+    void handle(const protocol::InputEvent &event) override { m_received->events << event; }
+    void releaseAll() override { ++m_received->releases; }
 
+private:
+    std::shared_ptr<Received> m_received;
+};
+
+// A host on loopback with one 320 × 240 display, the pattern on it.
+HostServer::Hooks testHooks(const std::shared_ptr<Received> &received) {
+    HostServer::Hooks hooks;
+    hooks.displays = [] {
+        DisplayInfo second{"TEST-2", "Side", 640, 480, 30, false};
+        DisplayInfo main{"TEST-1", "Pattern", 320, 240, 30, true};
+        return QList<DisplayInfo>{second, main};
+    };
+    hooks.codecs = {"H265", "H264"};
+    hooks.source = [](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
+        return std::make_unique<PatternSource>(request);
+    };
+    hooks.input = [received](const QString &) -> std::unique_ptr<InputSink> {
+        return std::make_unique<RecordingInput>(received);
+    };
+    return hooks;
+}
+
+HostServer::Options loopback(bool allowLocal) {
+    HostServer::Options options;
+    options.port = 0;
+    options.address = QHostAddress::LocalHost;
+    options.name = "Den";
+    options.tailscale = "/nonexistent/tailscale";
+    options.allowLocal = allowLocal;
+    return options;
+}
+
+// A tailscale that knows two devices: one of this account (ID ...836) and
+// one of another account whose ID differs only in its last digit, past what
+// a double holds exactly. It notes each call in calls beside it.
+QString fakeTailscale(const QString &directory) {
+    const QString command = directory + "/tailscale";
+    write(command, "#!/bin/sh\n"
+                   "echo \"$@\" >> '" + directory.toUtf8() + "/calls'\n"
+                   "case \"$1 $3\" in\n"
+                   "  'status '*) echo '{\"Self\":{\"UserID\":46514609191666836}}' ;;\n"
+                   "  'whois 100.64.0.1') echo '{\"UserProfile\":{\"ID\":46514609191666836}}' ;;\n"
+                   "  'whois 100.64.0.2') echo '{\"UserProfile\":{\"ID\":46514609191666837}}' ;;\n"
+                   "  *) exit 1 ;;\n"
+                   "esac\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
 
 // QTest types into widgets only; a QML window gets the keys one at a time.
 void type(QWindow *window, const char *text) {
@@ -407,41 +450,114 @@ private slots:
         QCOMPARE(negotiated.videoPayloadType, 98);
         QCOMPARE(negotiated.rtxPayloadType, 99);
         QCOMPARE(negotiated.transportCcId, 3);
-        QCOMPARE(negotiated.audioPayloadType, -1);
     }
 
-    void addressesGetTailRemotesPorts() {
-        QCOMPARE(Backend::hostUrl("box.tail.ts.net", false), QUrl("https://box.tail.ts.net:7443"));
-        QCOMPARE(Backend::hostUrl(" 192.168.1.20 ", true), QUrl("http://192.168.1.20:7444"));
-        QCOMPARE(Backend::hostUrl("https://box.tail.ts.net:9000/some/page", false), QUrl("https://box.tail.ts.net:9000"));
-        QVERIFY(!Backend::hostUrl("", false).isValid());
-        QVERIFY(!Backend::hostUrl("two words", false).isValid());
-        QVERIFY(!Backend::hostUrl("ftp://box", false).isValid());
+    void hostReadsWhatTheViewerSends() {
+        using Type = protocol::InputEvent::Type;
+        const auto move = protocol::parse(protocol::pointerMove(0.5, 0.25, 0, 7));
+        QVERIFY(move && move->type == Type::Move);
+        QVERIFY(qAbs(move->x - 0.5) < 0.001 && qAbs(move->y - 0.25) < 0.001);
+        const auto press = protocol::parse(protocol::pointerButton(true, 2, 1.0, 0.0, 0, 9));
+        QVERIFY(press && press->type == Type::ButtonDown && press->button == 2 && press->x == 1.0);
+        const auto release = protocol::parse(protocol::pointerButton(false, 0, 0.1, 0.9, 0, 10));
+        QVERIFY(release && release->type == Type::ButtonUp && release->button == 0);
+        const auto notch = protocol::parse(protocol::wheel(0.5, 0.5, 0, 50, 0, true));
+        QVERIFY(notch && notch->type == Type::Wheel && notch->notches && notch->hasPosition);
+        QCOMPARE(notch->dy, 50.0f);
+        const auto swipe = protocol::parse(protocol::wheel(0.5, 0.5, -3.5f, 0, 0));
+        QVERIFY(swipe && !swipe->notches);
+        QCOMPARE(swipe->dx, -3.5f);
+        const auto key = protocol::parse(protocol::key(true, "KeyA", protocol::Control, true));
+        QVERIFY(key && key->type == Type::KeyDown && key->repeat && key->code == "KeyA");
+        const auto up = protocol::parse(protocol::key(false, "ShiftLeft", 0));
+        QVERIFY(up && up->type == Type::KeyUp && !up->repeat);
+        // Cut short, or of a kind no viewer sends: nothing.
+        QVERIFY(!protocol::parse(QByteArray::fromHex("01" "00" "0080")));
+        QVERIFY(!protocol::parse(QByteArray::fromHex("05" "00" "00" "09") + "Key"));
+        QVERIFY(!protocol::parse(QByteArray::fromHex("7f")));
+        QVERIFY(!protocol::parse({}));
+        // Every key the viewer can name comes back as the same Linux key.
+        int named = 0;
+        for (quint32 code = 0; code < 0x300; ++code) {
+            const QByteArray dom = protocol::domCode(code);
+            if (dom.isEmpty())
+                continue;
+            ++named;
+            QCOMPARE(protocol::evdevCode(dom), code);
+        }
+        QVERIFY(named > 100);
+        QCOMPARE(protocol::evdevCode("NoSuchKey"), 0u);
     }
 
-    void aHostAddedByHandIsAskedWithItsToken() {
-        FakeHost host;
+    void addressesGetTheHostsPort() {
+        QCOMPARE(Backend::hostUrl("box"), QUrl("http://box:7450"));
+        QCOMPARE(Backend::hostUrl(" 100.80.159.12 "), QUrl("http://100.80.159.12:7450"));
+        QCOMPARE(Backend::hostUrl("http://box.tail.ts.net:9000/some/page"), QUrl("http://box.tail.ts.net:9000"));
+        QVERIFY(!Backend::hostUrl("").isValid());
+        QVERIFY(!Backend::hostUrl("two words").isValid());
+        QVERIFY(!Backend::hostUrl("https://box").isValid());
+    }
+
+    void onlyThisAccountsDevicesGetIn() {
+        QTemporaryDir dir;
+        TailnetGuard guard(fakeTailscale(dir.path()), false);
+        const auto ask = [&](const QString &address) {
+            std::optional<bool> answer;
+            guard.check(QHostAddress(address), [&](bool allowed) { answer = allowed; });
+            [[maybe_unused]] const bool settled = QTest::qWaitFor([&] { return answer.has_value(); }, 5000);
+            return answer;
+        };
+        QVERIFY(ask("100.64.0.1") == true);
+        QVERIFY(ask("100.64.0.2") == false);
+        QVERIFY(ask("100.64.0.9") == false);
+        // Over IPv6 it is the same device, and tailscaled isn't asked again.
+        QVERIFY(ask("::ffff:100.64.0.1") == true);
+        QVERIFY(ask("127.0.0.1") == false);
+        QCOMPARE(lines(dir.filePath("calls")), 4);
+
+        TailnetGuard local("/nonexistent/tailscale", true);
+        std::optional<bool> answer;
+        local.check(QHostAddress::LocalHost, [&](bool allowed) { answer = allowed; });
+        QVERIFY(answer.value_or(false));
+        // Without tailscale, no one else.
+        answer.reset();
+        local.check(QHostAddress("100.64.0.1"), [&](bool allowed) { answer = allowed; });
+        QTRY_VERIFY(answer.has_value());
+        QVERIFY(!*answer);
+    }
+
+    void theCodecIsOneBothHave() {
+        RtcSession session;
+        QString error;
+        const QString offer = session.createOffer(CodecChoice::Auto, &error);
+        QVERIFY2(!offer.isEmpty(), qPrintable(error));
+        QCOMPARE(offeredCodecs(offer), QStringList({"H265", "H264"}));
+        const QStringList both{"H265", "H264"};
+        QCOMPARE(chooseCodec(both, both, {}, {}), QString("H265"));
+        QCOMPARE(chooseCodec(both, both, {}, "H264"), QString("H264"));
+        QCOMPARE(chooseCodec(both, {"H264"}, {}, "H265"), QString("H264"));
+        QCOMPARE(chooseCodec(both, {"H264"}, "H265", {}), QString());
+        QCOMPARE(chooseCodec({"H264"}, both, "h264", {}), QString("H264"));
+        QCOMPARE(chooseCodec({}, both, {}, {}), QString());
+    }
+
+    void aHostAddedByHandIsListedAndKept() {
+        auto received = std::make_shared<Received>();
+        HostServer server(loopback(true), testHooks(received));
+        QVERIFY(server.listen(nullptr));
         QTemporaryDir dir;
         const QString settings = dir.filePath("tailview/hosts.conf");
-        const QString address = "127.0.0.1:" + QString::number(host.port());
         {
             Backend backend(settings, {});
-            QVERIFY(backend.addHost(address, "secret"));
+            QVERIFY(backend.addHost("127.0.0.1:" + QString::number(server.port())));
             QTRY_COMPARE(backend.hosts()->count(), 2);
             QTRY_VERIFY(!backend.searching());
-            // The token first, from the host's own origin, as its page would.
-            QCOMPARE(host.requests.value(0).path, QByteArray("/api/auth"));
-            QCOMPARE(host.requests.value(0).origin, "http://" + address.toUtf8());
-            QCOMPARE(QJsonDocument::fromJson(host.requests.value(0).body).object().value("token").toString(), "secret");
             // The main display comes first.
             HostModel *model = backend.hosts();
-            QCOMPARE(model->data(model->index(0), HostModel::DisplayIdRole).toString(), QString("eDP-1"));
+            QCOMPARE(model->data(model->index(0), HostModel::DisplayIdRole).toString(), QString("TEST-1"));
             QCOMPARE(model->data(model->index(0), HostModel::HostNameRole).toString(), QString("Den"));
-            QCOMPARE(model->data(model->index(1), HostModel::DisplayIdRole).toString(), QString("AGENT-001"));
+            QCOMPARE(model->data(model->index(1), HostModel::DisplayIdRole).toString(), QString("TEST-2"));
         }
-        // The token is kept where only its owner can read it.
-        QCOMPARE(QFile::permissions(settings) & (QFile::ReadGroup | QFile::ReadOther), QFile::Permissions());
-
         Backend again(settings, {});
         QTRY_COMPARE(again.hosts()->count(), 2);
         again.removeHost(0);
@@ -450,16 +566,68 @@ private slots:
         QCOMPARE(after.hosts()->count(), 0);
     }
 
-    void aWrongTokenIsShown() {
-        FakeHost host;
+    void aHostThatTurnsYouAwaySaysWhy() {
+        auto received = std::make_shared<Received>();
+        HostServer server(loopback(false), testHooks(received));
+        QVERIFY(server.listen(nullptr));
         QTemporaryDir dir;
         Backend backend(dir.filePath("hosts.conf"), {});
-        QVERIFY(backend.addHost("127.0.0.1:" + QString::number(host.port()), "guess"));
+        QVERIFY(backend.addHost("127.0.0.1:" + QString::number(server.port())));
         QTRY_VERIFY(!backend.searching());
         HostModel *model = backend.hosts();
         QCOMPARE(model->count(), 1);
         QVERIFY(!model->data(model->index(0), HostModel::ReachableRole).toBool());
-        QCOMPARE(model->data(model->index(0), HostModel::ErrorRole).toString(), QString("Wrong token."));
+        QCOMPARE(model->data(model->index(0), HostModel::ErrorRole).toString(),
+                 QString("This computer only shares its screen with its own Tailscale account."));
+    }
+
+    void aViewerWatchesAndWorksTheHost_data() {
+        QTest::addColumn<int>("codec");
+        QTest::newRow("H.264") << int(CodecChoice::H264);
+        QTest::newRow("H.265") << int(CodecChoice::H265);
+    }
+
+    void aViewerWatchesAndWorksTheHost() {
+        QFETCH(int, codec);
+        auto received = std::make_shared<Received>();
+        HostServer server(loopback(true), testHooks(received));
+        QVERIFY(server.listen(nullptr));
+
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        QSignalSpy ended(&connection, &Connection::ended);
+        // The host says its pointer is in the picture once the input channel is open.
+        QSignalSpy embedded(&connection, &Connection::cursorEmbeddedChanged);
+        Connection::Options options;
+        options.display = "TEST-1";
+        options.codec = CodecChoice(codec);
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        QVERIFY2(ended.isEmpty(), qPrintable(ended.value(0).value(0).toString()));
+        QCOMPARE(connection.codecName(), codec == int(CodecChoice::H265) ? QString("H.265") : QString("H.264"));
+        QCOMPARE(decoder.stats().size, QSize(320, 240));
+        QCOMPARE(server.sessionCount(), 1);
+
+        // Keys go in order on one channel, and a move with no button held on
+        // the other. A send that is queued returns false, so the results
+        // say nothing here.
+        QTRY_COMPARE(embedded.count(), 1);
+        QCOMPARE(embedded.value(0).value(0).toBool(), true);
+        connection.sendInput(protocol::key(true, "KeyA", 0));
+        connection.sendInput(protocol::key(false, "KeyA", 0));
+        QTRY_COMPARE(received->events.size(), 2);
+        connection.sendHover(protocol::pointerMove(0.25, 0.75, 0, 1));
+        QTRY_COMPARE(received->events.size(), 3);
+        using Type = protocol::InputEvent::Type;
+        QVERIFY(received->events[0].type == Type::KeyDown && received->events[0].code == "KeyA");
+        QVERIFY(received->events[1].type == Type::KeyUp);
+        QVERIFY(received->events[2].type == Type::Move && qAbs(received->events[2].x - 0.25) < 0.001);
+
+        // Saying goodbye ends the session on the host at once.
+        connection.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
+        QVERIFY(received->releases >= 1);
     }
 
     void keysGoToTheHostButTheChordsStay() {

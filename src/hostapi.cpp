@@ -9,10 +9,6 @@
 
 namespace hostapi {
 
-QByteArray origin(const QUrl &base) {
-    return (base.scheme() + "://" + base.authority()).toUtf8();
-}
-
 void request(QNetworkAccessManager *network, const QUrl &base, const QByteArray &method, const QString &path,
              const QJsonObject &body, int timeoutMs, QObject *context, Done done) {
     QUrl url = base;
@@ -21,12 +17,9 @@ void request(QNetworkAccessManager *network, const QUrl &base, const QByteArray 
     request.setTransferTimeout(timeoutMs);
     request.setRawHeader("Cache-Control", "no-store");
     QByteArray payload;
-    if (method != "GET") {
-        request.setRawHeader("Origin", origin(base));
-        if (!body.isEmpty()) {
-            request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-            payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
-        }
+    if (method != "GET" && !body.isEmpty()) {
+        request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     }
     QNetworkReply *reply = network->sendCustomRequest(request, method, payload);
     QPointer<QObject> guard(context);

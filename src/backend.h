@@ -1,6 +1,6 @@
 #pragma once
 
-// What the window shows and does: the TailRemote hosts on the tailnet and
+// What the window shows and does: the Tailview hosts on the tailnet and
 // those added by hand, their displays, and the one display being watched,
 // with how well that is going.
 
@@ -55,9 +55,9 @@ public:
     // than the screen has.
     Q_INVOKABLE void connectTo(int row, int screenWidth = 0, int screenHeight = 0);
     Q_INVOKABLE void stop();
-    // Adds a host by its address: a name on the tailnet, or with a token,
-    // the address of a host in Direct mode. False when it isn't an address.
-    Q_INVOKABLE bool addHost(const QString &address, const QString &token);
+    // Adds a host by its name or address on the tailnet. False when it
+    // isn't one.
+    Q_INVOKABLE bool addHost(const QString &address);
     Q_INVOKABLE void removeHost(int row);
     Q_INVOKABLE void dismissMessage();
     Q_INVOKABLE void setVideoSink(QObject *sink);
@@ -65,9 +65,9 @@ public:
     bool sendInput(const QByteArray &message);
     bool sendHover(const QByteArray &message);
 
-    // The address with the scheme and port TailRemote uses: HTTPS on 7443
-    // on the tailnet, HTTP on 7444 in Direct mode. Invalid when it isn't one.
-    static QUrl hostUrl(const QString &address, bool direct);
+    // The address with the scheme and port a host listens on, HTTP on 7450
+    // unless it says otherwise. Invalid when it isn't an address.
+    static QUrl hostUrl(const QString &address);
 
 signals:
     void searchingChanged();
