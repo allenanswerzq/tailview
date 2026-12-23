@@ -2,9 +2,9 @@
 
 Uses Tailview the way a restless person would, then checks that it keeps up.
 It runs a viewer on an agent display of this computer, so your own screen is
-left alone. It opens a screen of its own on the host and places two terminals
-there that log every byte they receive. Then it mixes these things in random
-order until the time runs out:
+left alone. It opens a screen of its own on the host, goes to an empty
+workspace there, and places two terminals on it that log every byte they
+receive. Then it mixes these things in random order until the time runs out:
 
 - typing, bursts of hundreds of keys, mashing several keys at once, and holding
   keys down so they repeat

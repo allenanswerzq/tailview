@@ -27,7 +27,7 @@ jobs:
         # The window tests draw text, and the container has no font until one is installed. The host tests encode on the CPU with x264 and x265.
         run: |
           pacman -S --noconfirm --needed base-devel cmake dbus \
-            qt6-base qt6-declarative qt6-multimedia qt6-wayland qt6-svg \
+            qt6-base qt6-declarative qt6-wayland qt6-svg \
             ffmpeg x264 x265 libdrm mesa libxkbcommon wayland wayland-protocols openssl ttf-dejavu
 
       - name: Set up a user and a locale like a desktop's

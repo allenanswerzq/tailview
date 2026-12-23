@@ -17,11 +17,12 @@
 #include "hostmodel.h"
 
 class QNetworkAccessManager;
-class QVideoSink;
+class RemotePicture;
 class VideoDecoder;
 
 class Backend : public QObject {
     Q_OBJECT
+    Q_MOC_INCLUDE("remotepicture.h")
     Q_PROPERTY(HostModel *hosts READ hosts CONSTANT)
     Q_PROPERTY(bool searching READ searching NOTIFY searchingChanged)
     // idle, starting, streaming or reconnecting.
@@ -75,7 +76,8 @@ public:
     Q_INVOKABLE bool addHost(const QString &address);
     Q_INVOKABLE void removeHost(int row);
     Q_INVOKABLE void dismissMessage();
-    Q_INVOKABLE void setVideoSink(QObject *sink);
+    // What in the window shows the pictures.
+    Q_INVOKABLE void showOn(RemotePicture *screen);
     // A line for the log, about the window.
     Q_INVOKABLE void note(const QString &line);
 
@@ -127,7 +129,7 @@ private:
     HostModel m_model;
     QList<HostEntry> m_hosts;
     QPointer<QProcess> m_process;
-    QPointer<QVideoSink> m_sink;
+    QPointer<RemotePicture> m_screen;
     bool m_searching = false;
     QString m_message;
     Current m_current;

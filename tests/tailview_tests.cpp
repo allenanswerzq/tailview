@@ -38,6 +38,7 @@
 #include "pointerwatch.h"
 #include "protocol.h"
 #include "remoteinput.h"
+#include "remotepicture.h"
 #include "rtcsession.h"
 #include "rtp.h"
 #include "screenspec.h"
@@ -49,6 +50,10 @@
 #include "translator.h"
 #include "virtualscreens.h"
 #include "windowfit.h"
+
+extern "C" {
+#include <libavutil/frame.h>
+}
 
 namespace {
 
@@ -519,6 +524,7 @@ private slots:
     void initTestCase() {
         QQuickStyle::setStyle("Material");
         qmlRegisterType<RemoteInput>("Tailview", 1, 0, "RemoteInput");
+        qmlRegisterType<RemotePicture>("Tailview", 1, 0, "RemotePicture");
     }
 
     void inputIsEncodedAsTheBrowserViewerSendsIt() {
@@ -1433,6 +1439,68 @@ private slots:
         QTRY_COMPARE(server.sessionCount(), 0);
     }
 
+    void aPictureShowsInItsOwnColors() {
+        // Drawn however this platform draws windows: with OpenGL on a real
+        // display (QT_QPA_PLATFORM=wayland), and without it offscreen.
+        QQuickWindow window;
+        window.resize(200, 100);
+        RemotePicture screen(window.contentItem());
+        screen.setSize({200, 100});
+        QSignalSpy sized(&screen, &RemotePicture::sourceSizeChanged);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // Red on the left and gray on the right, as BT.709 and BT.601 have
+        // them, with three planes and with two.
+        const auto picture = [](AVPixelFormat format, AVColorSpace space, int redY, int redU, int redV) {
+            AVFrame *frame = av_frame_alloc();
+            frame->format = format;
+            frame->width = 100;
+            frame->height = 50;
+            frame->colorspace = space;
+            frame->color_range = AVCOL_RANGE_MPEG;
+            av_frame_get_buffer(frame, 0);
+            for (int y = 0; y < 50; ++y)
+                for (int x = 0; x < 100; ++x)
+                    frame->data[0][y * frame->linesize[0] + x] = uint8_t(x < 50 ? redY : 126);
+            for (int y = 0; y < 25; ++y) {
+                for (int x = 0; x < 50; ++x) {
+                    const auto u = uint8_t(x < 25 ? redU : 128), v = uint8_t(x < 25 ? redV : 128);
+                    if (format == AV_PIX_FMT_NV12) {
+                        frame->data[1][y * frame->linesize[1] + 2 * x] = u;
+                        frame->data[1][y * frame->linesize[1] + 2 * x + 1] = v;
+                    } else {
+                        frame->data[1][y * frame->linesize[1] + x] = u;
+                        frame->data[2][y * frame->linesize[2] + x] = v;
+                    }
+                }
+            }
+            auto made = std::make_shared<const Picture>(frame);
+            av_frame_free(&frame);
+            return made;
+        };
+        const auto near = [](QColor color, int red, int green, int blue) {
+            return qAbs(color.red() - red) <= 3 && qAbs(color.green() - green) <= 3 && qAbs(color.blue() - blue) <= 3;
+        };
+        for (const PicturePointer &shown : {picture(AV_PIX_FMT_YUV420P, AVCOL_SPC_BT709, 63, 102, 240),
+                                            picture(AV_PIX_FMT_NV12, AVCOL_SPC_BT709, 63, 102, 240),
+                                            picture(AV_PIX_FMT_NV12, AVCOL_SPC_SMPTE170M, 81, 90, 240)}) {
+            screen.show(shown);
+            const QImage image = window.grabWindow();
+            // A desktop may make the window another size, not the picture.
+            const double ratio = double(image.width()) / window.width();
+            QVERIFY(near(image.pixelColor(int(50 * ratio), int(50 * ratio)), 255, 0, 0));
+            QVERIFY(near(image.pixelColor(int(150 * ratio), int(50 * ratio)), 128, 128, 128));
+        }
+        QCOMPARE(screen.sourceSize(), QSize(100, 50));
+        QCOMPARE(sized.count(), 1);
+
+        // Nothing is left of it once there is no picture.
+        screen.show(nullptr);
+        QCOMPARE(sized.count(), 2);
+        QVERIFY(near(window.grabWindow().pixelColor(50, 50), 255, 255, 255));
+    }
+
     void aScreenIsMadeAsNearTheWindowAsItCanBe() {
         const auto fitted = [](QSize pixels, double scale, QSize limit = {}) {
             return ScreenSpec::fitted({pixels, scale, 60}, limit);
@@ -2338,11 +2406,11 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        // Nothing found, and no video until there is something to watch.
+        // Nothing found, and no picture until there is something to watch.
         auto *empty = item(window->contentItem(), "empty");
         QVERIFY(empty);
         QVERIFY(empty->isVisible());
-        QCOMPARE(item(window->contentItem(), "videoLoader")->property("active").toBool(), false);
+        QVERIFY(item(window->contentItem(), "picture")->property("sourceSize").toSize().isEmpty());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

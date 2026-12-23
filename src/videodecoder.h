@@ -2,14 +2,13 @@
 
 // Decodes the host's H.264 or H.265 frames as they arrive, on its own thread,
 // with VA-API when the GPU has it and in software otherwise, and hands each
-// picture to a QVideoSink. A remote screen can't wait for a frame queue, so
+// picture to the window. A remote screen can't wait for a frame queue, so
 // this links libavcodec directly rather than going through the ffmpeg tool:
 // one frame in, one picture out, no buffering.
 
 #include <QObject>
 #include <QPointer>
 #include <QSize>
-#include <QVideoFrame>
 
 #include <atomic>
 #include <condition_variable>
@@ -17,9 +16,10 @@
 #include <mutex>
 #include <thread>
 
+#include "picture.h"
 #include "videoreceiver.h"
 
-class QVideoSink;
+class RemotePicture;
 struct AVBufferRef;
 struct AVCodecContext;
 struct AVFrame;
@@ -42,14 +42,17 @@ public:
 
     // From any thread.
     void push(EncodedFrame &&frame);
-    // The sink every new picture goes to, on the GUI thread.
-    void setSink(QVideoSink *sink);
+    // What shows every new picture, on the GUI thread.
+    void setScreen(RemotePicture *screen);
     // The newest picture, for a snapshot.
-    QVideoFrame lastFrame() const;
+    PicturePointer lastPicture() const;
     Stats stats() const;
     // Drops what is queued and waits for the next keyframe, as a new session
     // starts.
     void reset();
+    // Lets go of the codec and the last picture, and the GPU's memory with
+    // them, until a new session starts.
+    void rest();
 
 signals:
     // The decoder couldn't make sense of a frame, so the pictures after it
@@ -69,6 +72,7 @@ private:
     std::deque<EncodedFrame> m_queue;
     bool m_stopping = false;
     bool m_reset = false;
+    bool m_resting = false;
 
     // Decoder thread only.
     AVCodecContext *m_context = nullptr;
@@ -77,8 +81,8 @@ private:
     bool m_hardwareFailed = false;
     bool m_waitForKeyframe = true;
 
-    QPointer<QVideoSink> m_sink;
-    QVideoFrame m_latest;
+    QPointer<RemotePicture> m_screen;
+    PicturePointer m_latest;
     std::atomic<bool> m_posted{false};
     // Set until the first picture after a reset is announced.
     std::atomic<bool> m_announce{true};

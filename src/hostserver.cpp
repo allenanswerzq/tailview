@@ -15,6 +15,7 @@
 
 #include <algorithm>
 
+#include "heap.h"
 #include "hostsession.h"
 
 namespace {
@@ -533,6 +534,7 @@ void HostServer::removeSession(HostSession *session) {
         return;
     session->disconnect(this);
     session->deleteLater();
+    heap::giveBackSoon(this);
     emit sessionsChanged(sessionCount());
 }
 

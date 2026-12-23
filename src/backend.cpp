@@ -9,13 +9,13 @@
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QVideoFrame>
-#include <QVideoSink>
 
 #include <algorithm>
 #include <cmath>
 
+#include "heap.h"
 #include "log.h"
+#include "remotepicture.h"
 #include "videodecoder.h"
 
 namespace {
@@ -69,8 +69,10 @@ Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject 
         if (state == Connection::State::Idle) {
             // The next session starts on a black screen, not this one's
             // last picture.
-            if (m_sink)
-                m_sink->setVideoFrame({});
+            m_decoder->rest();
+            if (m_screen)
+                m_screen->show(nullptr);
+            heap::giveBackSoon(this);
             m_cursorName.clear();
             m_cursorEmbedded = false;
             emit cursorChanged();
@@ -340,7 +342,6 @@ void Backend::connectTo(int row, const QVariantMap &viewer) {
     // As many pictures a second as the viewer's screen shows.
     if (const double rate = viewer.value("refreshRate").toDouble(); rate >= 1)
         options.fps = int(std::lround(rate));
-    m_decoder->setSink(m_sink);
     m_connection->start(m_current.url, options);
 }
 
@@ -397,9 +398,11 @@ void Backend::setMessage(const QString &message) {
     emit messageChanged();
 }
 
-void Backend::setVideoSink(QObject *sink) {
-    m_sink = qobject_cast<QVideoSink *>(sink);
-    m_decoder->setSink(m_sink);
+void Backend::showOn(RemotePicture *screen) {
+    m_screen = screen;
+    m_decoder->setScreen(screen);
+    connect(screen, &RemotePicture::drawnFrom, m_connection,
+            [this](const QString &where) { m_connection->say(QStringLiteral("The pictures are drawn from %1").arg(where)); });
 }
 
 bool Backend::sendInput(const QByteArray &message) {

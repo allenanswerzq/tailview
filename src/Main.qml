@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
-import QtMultimedia
 import Tailview
 
 ApplicationWindow {
@@ -56,10 +55,9 @@ ApplicationWindow {
     // The window takes the picture's shape when it floats (WindowFit); a
     // screen made for the window has its shape already.
     function fitToPicture() {
-        const video = videoLoader.item
-        if (!streaming || backend.madeScreen || !video || video.sourceRect.width <= 0 || video.sourceRect.height <= 0)
+        if (!streaming || backend.madeScreen || picture.sourceSize.width <= 0 || picture.sourceSize.height <= 0)
             return
-        windowFit.fit(win, Qt.size(video.sourceRect.width, video.sourceRect.height))
+        windowFit.fit(win, picture.sourceSize)
     }
 
     function toast(text) {
@@ -87,9 +85,7 @@ ApplicationWindow {
     onActiveChanged: if (watching) backend.note(active ? "Window has the keyboard" : "Window lost the keyboard")
 
     onWatchingChanged: {
-        if (watching) {
-            videoLoader.active = true
-        } else {
+        if (!watching) {
             if (visibility === Window.FullScreen)
                 showNormal()
             showStats = false
@@ -319,39 +315,26 @@ ApplicationWindow {
         anchors.fill: parent
         visible: win.watching
 
-        // Video starts Qt Multimedia, which costs the window's first second,
-        // so it's made with the first session and kept for the next.
-        Loader {
-            id: videoLoader
-            objectName: "videoLoader"
-            anchors.fill: parent
-            active: false
-            sourceComponent: Item {
-                readonly property alias videoSink: video.videoSink
-                readonly property rect sourceRect: video.sourceRect
-                // Where the picture is, in the window.
-                readonly property rect contentRect: Qt.rect(video.x + video.contentRect.x, video.y + video.contentRect.y,
-                                                            video.contentRect.width, video.contentRect.height)
-
-                VideoOutput {
-                    id: video
-                    readonly property real ratio: win.devicePixelRatio
-                    // A screen made for this window comes pixel for pixel. A
-                    // compositor makes screens in steps, so it may fall a few
-                    // pixels short of the window; it is larger only for the
-                    // moment it takes to follow a window made smaller.
-                    readonly property bool exact: backend.madeScreen && sourceRect.width > 0
-                                                  && sourceRect.width <= Math.ceil(parent.width * ratio)
-                                                  && sourceRect.height <= Math.ceil(parent.height * ratio)
-                    width: exact ? sourceRect.width / ratio : parent.width
-                    height: exact ? sourceRect.height / ratio : parent.height
-                    x: Math.round((parent.width - width) / 2 * ratio) / ratio
-                    y: Math.round((parent.height - height) / 2 * ratio) / ratio
-                    fillMode: VideoOutput.PreserveAspectFit
-                    onSourceRectChanged: win.fitToPicture()
-                }
-            }
-            onLoaded: backend.setVideoSink(item.videoSink)
+        RemotePicture {
+            id: picture
+            objectName: "picture"
+            readonly property real ratio: win.devicePixelRatio
+            // A screen made for this window comes pixel for pixel. A
+            // compositor makes screens in steps, so it may fall a few
+            // pixels short of the window; it is larger only for the
+            // moment it takes to follow a window made smaller.
+            readonly property bool exact: backend.madeScreen
+                                          && sourceSize.width <= Math.ceil(parent.width * ratio)
+                                          && sourceSize.height <= Math.ceil(parent.height * ratio)
+            // Any other is as large as fits.
+            readonly property real grown: exact || sourceSize.width <= 0 || sourceSize.height <= 0 ? 1
+                : Math.min(parent.width * ratio / sourceSize.width, parent.height * ratio / sourceSize.height)
+            width: Math.round(sourceSize.width * grown) / ratio
+            height: Math.round(sourceSize.height * grown) / ratio
+            x: Math.round((parent.width - width) / 2 * ratio) / ratio
+            y: Math.round((parent.height - height) / 2 * ratio) / ratio
+            onSourceSizeChanged: win.fitToPicture()
+            Component.onCompleted: backend.showOn(picture)
         }
 
         RemoteInput {
@@ -360,7 +343,7 @@ ApplicationWindow {
             anchors.fill: parent
             target: backend
             active: win.streaming
-            contentRect: videoLoader.item ? videoLoader.item.contentRect : Qt.rect(0, 0, width, height)
+            contentRect: Qt.rect(picture.x, picture.y, picture.width, picture.height)
             cursorName: backend.cursorName
             cursorHidden: backend.cursorEmbedded
             stalled: backend.link === "stalled"

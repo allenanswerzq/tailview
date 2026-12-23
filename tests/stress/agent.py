@@ -279,6 +279,19 @@ class Agent:
             f"hl.dsp.window.move({{ workspace = {quoted(workspace)}, window = {quoted(address)} }})",
             f"movetoworkspacesilent {workspace},{address}")
 
+    def op_empty_workspace(self, req):
+        """Shows a workspace with no window but the test's own on a monitor, so nobody's window is in the way."""
+        mine = set(req.get("mine") or ())
+        taken = {(c.get("workspace") or {}).get("id") for c in self.hypr.json("clients") if c["address"] not in mine}
+        monitor = next(m for m in self.hypr.json("monitors") if m["name"] == req["monitor"])
+        was = free = monitor["activeWorkspace"]["id"]
+        while free in taken:
+            free += 1
+        if free != was:
+            self.op_focus_monitor(req)
+            self.hypr.dispatch(f"hl.dsp.focus({{ workspace = {quoted(str(free))} }})", f"workspace {free}")
+        return {"was": was, "now": free}
+
     def op_close_window(self, req):
         address = "address:" + req["address"]
         return self.hypr.dispatch(f"hl.dsp.window.close({{ window = {quoted(address)} }})",

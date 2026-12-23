@@ -247,7 +247,8 @@ int runProbe(const QStringList &arguments) {
             result["error"] = error;
         const QString png = parser.value(pngOption);
         if (!png.isEmpty()) {
-            const QImage image = decoder.lastFrame().toImage();
+            const PicturePointer picture = decoder.lastPicture();
+            const QImage image = picture ? picture->toImage() : QImage();
             result["png"] = !image.isNull() && image.save(png);
         }
         printLine(QJsonDocument(result).toJson(QJsonDocument::Indented).trimmed());

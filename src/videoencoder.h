@@ -14,12 +14,11 @@
 #include <cstdint>
 #include <vector>
 
+#include "screenconverter.h"
 #include "videoreceiver.h"
 
 struct AVBufferRef;
 struct AVCodecContext;
-struct AVFilterContext;
-struct AVFilterGraph;
 struct AVFrame;
 struct AVPacket;
 struct SwsContext;
@@ -33,15 +32,6 @@ public:
         QSize maxSize;
         // Bits per second, or 0 to pick from the size and frame rate.
         int64_t bitrate = 0;
-    };
-    // One plane of a dmabuf, as wlr-screencopy fills it.
-    struct Dmabuf {
-        int fd = -1;
-        uint32_t format = 0;
-        uint64_t modifier = 0;
-        uint32_t offset = 0;
-        uint32_t stride = 0;
-        QSize size;
     };
 
     VideoEncoder();
@@ -62,7 +52,7 @@ public:
 
     // Each appends the encoded frame to out, which stays as it was when the
     // encoder has nothing yet; false when encoding failed.
-    bool encode(const Dmabuf &picture, bool keyframe, int64_t ptsUs, std::vector<uint8_t> &out,
+    bool encode(const ScreenBuffer &picture, bool keyframe, int64_t ptsUs, std::vector<uint8_t> &out,
                 bool *wasKeyframe = nullptr);
     bool encode(const uint8_t *bgrx, int stride, bool keyframe, int64_t ptsUs, std::vector<uint8_t> &out,
                 bool *wasKeyframe = nullptr);
@@ -87,11 +77,7 @@ private:
     QSize m_output;
     int64_t m_bitrate = 0;
     QString m_error;
-    AVBufferRef *m_drmDevice = nullptr;
-    AVBufferRef *m_drmFrames = nullptr;
-    AVFilterGraph *m_graph = nullptr;
-    AVFilterContext *m_bufferSource = nullptr;
-    AVFilterContext *m_bufferSink = nullptr;
+    ScreenConverter m_converter;
     AVCodecContext *m_codec = nullptr;
     AVPacket *m_packet = nullptr;
     AVFrame *m_scratch = nullptr;

@@ -65,8 +65,9 @@ SUPER_MENUS = [("MetaLeft", "Space"), ("MetaLeft", "AltLeft", "Space"), ("MetaLe
 SUPER_AS_CTRL = list("acdefnoprstvwxyz") + list("1234569") + ["0"]
 # What Caps Lock held does under Kanata's hyper layer: arrows, pages, delete.
 CAPS_KEYS = list("hjkluiopd")
-# Terminal keys that take over the terminal or paste what is on the clipboard.
-TERMINAL_TAKEOVERS = {("ControlLeft", "ShiftLeft", k) for k in ("Space", "f", "b", "n", "o", "v", "c")} | {
+# Keys that take over the terminal, paste what is on the clipboard, or have an
+# input method take the letters after them for a character's number (U).
+TERMINAL_TAKEOVERS = {("ControlLeft", "ShiftLeft", k) for k in ("Space", "f", "b", "n", "o", "v", "c", "u")} | {
     ("ShiftLeft", "Insert")}
 
 # Hyprland's key names, where they differ from ours.
@@ -451,7 +452,9 @@ class Stress:
             raise Abort("the viewer did not make a screen of its own on the host; nothing was typed there")
         wait_for(self.viewer.watching, 15, "the viewer to show the host")
         time.sleep(1.5)
-        self.log("setup", step="connected", monitor=self.monitor, first=first)
+        workspace = self.agent.call("empty_workspace", monitor=self.monitor,
+                                    mine=[w["address"] for w in self.windows.values()])
+        self.log("setup", step="connected", monitor=self.monitor, first=first, workspace=workspace)
 
     def open_from_list(self):
         host, label = self.args.host, self.args.display_label

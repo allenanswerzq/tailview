@@ -302,7 +302,7 @@ struct ScreenSource::Private {
             encoderFlipped = flipped;
             keyframe = true;
         }
-        VideoEncoder::Dmabuf picture;
+        ScreenBuffer picture;
         picture.fd = slot.fd;
         picture.format = format;
         picture.modifier = slot.modifier;

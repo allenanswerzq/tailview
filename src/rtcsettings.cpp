@@ -36,6 +36,9 @@ void apply() {
         // 0.05 + 0.1 + 0.2 + 0.4 + 0.8 s, then a second each: about 12 s.
         settings.maxRetransmitAttempts = 16;
         rtc::SetSctpSettings(settings);
+        // One stream and its two channels don't need the usual thread for
+        // each of the CPU's, all with memory of their own.
+        rtc::SetThreadPoolSize(4);
     });
 }
 

@@ -1,45 +1,15 @@
 #include "videodecoder.h"
 
-#include <QAbstractVideoBuffer>
-#include <QCoreApplication>
-#include <QVideoFrameFormat>
-#include <QVideoSink>
-
 #include <chrono>
+
+#include "remotepicture.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/pixdesc.h>
 }
 
 namespace {
-
-// Hands Qt the planes of a decoded AVFrame without copying them; the frame
-// is freed with the last QVideoFrame that refers to it.
-class FrameBuffer : public QAbstractVideoBuffer {
-public:
-    FrameBuffer(AVFrame *frame, QVideoFrameFormat format) : m_frame(frame), m_format(std::move(format)) {}
-    ~FrameBuffer() override { av_frame_free(&m_frame); }
-
-    MapData map(QVideoFrame::MapMode) override {
-        MapData data;
-        const int planes = m_format.planeCount();
-        data.planeCount = planes;
-        for (int i = 0; i < planes; ++i) {
-            const int height = i == 0 ? m_frame->height : (m_frame->height + 1) / 2;
-            data.data[i] = m_frame->data[i];
-            data.bytesPerLine[i] = m_frame->linesize[i];
-            data.dataSize[i] = m_frame->linesize[i] * height;
-        }
-        return data;
-    }
-    QVideoFrameFormat format() const override { return m_format; }
-
-private:
-    AVFrame *m_frame;
-    QVideoFrameFormat m_format;
-};
 
 AVPixelFormat pickHardware(AVCodecContext *, const AVPixelFormat *formats) {
     for (const AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE; ++f) {
@@ -47,16 +17,6 @@ AVPixelFormat pickHardware(AVCodecContext *, const AVPixelFormat *formats) {
             return *f;
     }
     return formats[0];
-}
-
-QVideoFrameFormat::PixelFormat qtFormat(int format) {
-    switch (format) {
-    case AV_PIX_FMT_NV12: return QVideoFrameFormat::Format_NV12;
-    case AV_PIX_FMT_P010: return QVideoFrameFormat::Format_P010;
-    case AV_PIX_FMT_YUV420P:
-    case AV_PIX_FMT_YUVJ420P: return QVideoFrameFormat::Format_YUV420P;
-    default: return QVideoFrameFormat::Format_Invalid;
-    }
 }
 
 } // namespace
@@ -79,6 +39,8 @@ VideoDecoder::~VideoDecoder() {
 void VideoDecoder::push(EncodedFrame &&frame) {
     {
         std::lock_guard lock(m_mutex);
+        if (m_resting)
+            return;
         // Falling this far behind means the GPU can't keep up; every frame
         // still needs the one before it, so start over at a keyframe.
         if (m_queue.size() > 20) {
@@ -97,19 +59,30 @@ void VideoDecoder::reset() {
         std::lock_guard lock(m_mutex);
         m_queue.clear();
         m_reset = true;
+        m_resting = false;
     }
     m_announce = true;
     m_wake.notify_one();
 }
 
-void VideoDecoder::setSink(QVideoSink *sink) {
-    m_sink = sink;
-    std::lock_guard lock(m_mutex);
-    if (m_sink && m_latest.isValid())
-        m_sink->setVideoFrame(m_latest);
+void VideoDecoder::rest() {
+    {
+        std::lock_guard lock(m_mutex);
+        m_queue.clear();
+        m_latest.reset();
+        m_reset = false;
+        m_resting = true;
+    }
+    m_wake.notify_one();
 }
 
-QVideoFrame VideoDecoder::lastFrame() const {
+void VideoDecoder::setScreen(RemotePicture *screen) {
+    m_screen = screen;
+    if (const PicturePointer latest = lastPicture(); m_screen && latest)
+        m_screen->show(latest);
+}
+
+PicturePointer VideoDecoder::lastPicture() const {
     std::lock_guard lock(m_mutex);
     return m_latest;
 }
@@ -134,6 +107,8 @@ bool VideoDecoder::open(VideoCodec codec, bool hardware) {
         m_context->hw_device_ctx = av_buffer_ref(m_device);
         m_context->get_format = pickHardware;
         m_context->thread_count = 1;
+        // The pictures on their way to the screen, and those still on it.
+        m_context->extra_hw_frames = 4;
         usingHardware = true;
     } else {
         // Slice threads add no delay; frame threads would hold frames back.
@@ -162,9 +137,16 @@ void VideoDecoder::run() {
         EncodedFrame encoded;
         {
             std::unique_lock lock(m_mutex);
-            m_wake.wait(lock, [&] { return m_stopping || m_reset || !m_queue.empty(); });
+            m_wake.wait(lock, [&] {
+                return m_stopping || m_reset || !m_queue.empty() || (m_resting && m_context);
+            });
             if (m_stopping)
                 break;
+            if (m_resting) {
+                lock.unlock();
+                closeCodec();
+                continue;
+            }
             if (m_reset) {
                 m_reset = false;
                 m_waitForKeyframe = true;
@@ -230,44 +212,19 @@ void VideoDecoder::run() {
 }
 
 void VideoDecoder::present(AVFrame *decoded) {
-    AVFrame *image = av_frame_alloc();
-    if (decoded->format == AV_PIX_FMT_VAAPI) {
-        if (av_hwframe_transfer_data(image, decoded, 0) < 0) {
-            av_frame_free(&image);
-            return;
-        }
-        av_frame_copy_props(image, decoded);
-    } else {
-        av_frame_ref(image, decoded);
-    }
-    const auto pixelFormat = qtFormat(image->format);
-    if (pixelFormat == QVideoFrameFormat::Format_Invalid) {
-        qWarning("tailview: can't show %s pictures", av_get_pix_fmt_name(AVPixelFormat(image->format)));
-        av_frame_free(&image);
-        return;
-    }
-    const QSize size(image->width, image->height);
-    QVideoFrameFormat format(size, pixelFormat);
-    switch (decoded->colorspace) {
-    case AVCOL_SPC_BT470BG:
-    case AVCOL_SPC_SMPTE170M: format.setColorSpace(QVideoFrameFormat::ColorSpace_BT601); break;
-    case AVCOL_SPC_BT2020_NCL:
-    case AVCOL_SPC_BT2020_CL: format.setColorSpace(QVideoFrameFormat::ColorSpace_BT2020); break;
-    default: format.setColorSpace(QVideoFrameFormat::ColorSpace_BT709); break;
-    }
-    format.setColorRange(decoded->color_range == AVCOL_RANGE_JPEG ? QVideoFrameFormat::ColorRange_Full
-                                                                  : QVideoFrameFormat::ColorRange_Video);
-    QVideoFrame videoFrame(std::make_unique<FrameBuffer>(image, format));
-
+    const auto picture = std::make_shared<const Picture>(decoded);
+    const QSize size = picture->size();
     bool sizeChanged;
     {
         std::lock_guard lock(m_mutex);
+        if (m_resting)
+            return;
         sizeChanged = m_stats.size != size;
         m_stats.size = size;
-        m_latest = videoFrame;
+        m_latest = picture;
     }
     if (m_announce.exchange(false) || sizeChanged)
-        QMetaObject::invokeMethod(this, [this, size] { emit picture(size); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, size] { emit this->picture(size); }, Qt::QueuedConnection);
     // Only the newest picture matters: one hand-off to the GUI thread at a
     // time, which takes whatever is newest when it runs.
     if (!m_posted.exchange(true)) {
@@ -275,13 +232,8 @@ void VideoDecoder::present(AVFrame *decoded) {
             this,
             [this] {
                 m_posted = false;
-                QVideoFrame newest;
-                {
-                    std::lock_guard lock(m_mutex);
-                    newest = m_latest;
-                }
-                if (m_sink && newest.isValid())
-                    m_sink->setVideoFrame(newest);
+                if (const PicturePointer newest = lastPicture(); m_screen && newest)
+                    m_screen->show(newest);
             },
             Qt::QueuedConnection);
     }

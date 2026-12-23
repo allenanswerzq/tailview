@@ -7,11 +7,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavfilter/avfilter.h>
-#include <libavfilter/buffersink.h>
-#include <libavfilter/buffersrc.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
@@ -28,22 +24,6 @@ QString averror(int code) {
     return QString::fromUtf8(text);
 }
 
-AVPixelFormat pixelFormat(uint32_t format) {
-    switch (format) {
-    case DRM_FORMAT_XRGB8888: return AV_PIX_FMT_BGR0;
-    case DRM_FORMAT_ARGB8888: return AV_PIX_FMT_BGRA;
-    case DRM_FORMAT_XBGR8888: return AV_PIX_FMT_RGB0;
-    case DRM_FORMAT_ABGR8888: return AV_PIX_FMT_RGBA;
-    case DRM_FORMAT_XRGB2101010: return AV_PIX_FMT_X2RGB10;
-    case DRM_FORMAT_XBGR2101010: return AV_PIX_FMT_X2BGR10;
-    default: return AV_PIX_FMT_NONE;
-    }
-}
-
-void freeDescriptor(void *, uint8_t *data) {
-    av_free(data);
-}
-
 } // namespace
 
 VideoEncoder::VideoEncoder() = default;
@@ -54,10 +34,7 @@ VideoEncoder::~VideoEncoder() {
 
 void VideoEncoder::close() {
     avcodec_free_context(&m_codec);
-    avfilter_graph_free(&m_graph);
-    m_bufferSource = m_bufferSink = nullptr;
-    av_buffer_unref(&m_drmFrames);
-    av_buffer_unref(&m_drmDevice);
+    m_converter.close();
     av_packet_free(&m_packet);
     av_frame_free(&m_scratch);
     sws_freeContext(m_scaler);
@@ -129,84 +106,17 @@ QSize VideoEncoder::hardwareLimit(const QString &renderNode, VideoCodec codec) {
 bool VideoEncoder::openHardware(const Settings &settings, const QString &renderNode, uint32_t format, QSize size,
                                 bool flip, QString *error) {
     close();
-    const auto fail = [&](const QString &why) {
-        m_error = why;
-        if (error)
-            *error = why;
-        close();
-        return false;
-    };
-    const AVPixelFormat softwareFormat = pixelFormat(format);
-    if (softwareFormat == AV_PIX_FMT_NONE)
-        return fail(QStringLiteral("The screen comes in a pixel format (%1) the encoder doesn't take.")
-                        .arg(format, 8, 16, QLatin1Char('0')));
     m_source = size;
     m_output = fit(size, settings.maxSize);
-
-    int result = av_hwdevice_ctx_create(&m_drmDevice, AV_HWDEVICE_TYPE_DRM, renderNode.toUtf8().constData(),
-                                        nullptr, 0);
-    if (result < 0)
-        return fail(QStringLiteral("Can't open %1: %2").arg(renderNode, averror(result)));
-    m_drmFrames = av_hwframe_ctx_alloc(m_drmDevice);
-    if (!m_drmFrames)
-        return fail(QStringLiteral("Out of memory."));
-    auto *frames = reinterpret_cast<AVHWFramesContext *>(m_drmFrames->data);
-    frames->format = AV_PIX_FMT_DRM_PRIME;
-    frames->sw_format = softwareFormat;
-    frames->width = size.width();
-    frames->height = size.height();
-    if ((result = av_hwframe_ctx_init(m_drmFrames)) < 0)
-        return fail(QStringLiteral("Can't take dmabufs: %1").arg(averror(result)));
-
-    // The dmabuf becomes a VA-API surface as it is (hwmap), which the GPU's
-    // video processor scales and converts to the encoder's NV12.
-    m_graph = avfilter_graph_alloc();
-    m_bufferSource = avfilter_graph_alloc_filter(m_graph, avfilter_get_by_name("buffer"), "in");
-    AVBufferSrcParameters *parameters = av_buffersrc_parameters_alloc();
-    if (!m_graph || !m_bufferSource || !parameters) {
-        av_free(parameters);
-        return fail(QStringLiteral("Out of memory."));
+    if (!m_converter.open(renderNode, format, m_source, m_output, flip)) {
+        m_error = m_converter.error();
+        if (error)
+            *error = m_error;
+        close();
+        return false;
     }
-    parameters->format = AV_PIX_FMT_DRM_PRIME;
-    parameters->width = size.width();
-    parameters->height = size.height();
-    parameters->time_base = AVRational{1, 1000000};
-    parameters->sample_aspect_ratio = AVRational{1, 1};
-    parameters->hw_frames_ctx = m_drmFrames;
-    result = av_buffersrc_parameters_set(m_bufferSource, parameters);
-    av_free(parameters);
-    if (result < 0 || (result = avfilter_init_str(m_bufferSource, nullptr)) < 0)
-        return fail(QStringLiteral("Can't set up the converter: %1").arg(averror(result)));
-    result = avfilter_graph_create_filter(&m_bufferSink, avfilter_get_by_name("buffersink"), "out", nullptr,
-                                          nullptr, m_graph);
-    if (result < 0)
-        return fail(QStringLiteral("Can't set up the converter: %1").arg(averror(result)));
-
-    const QString chain = QStringLiteral("hwmap=mode=direct:derive_device=vaapi,%1"
-                                         "scale_vaapi=w=%2:h=%3:format=nv12:out_color_matrix=bt709:out_range=limited")
-                              .arg(flip ? QStringLiteral("transpose_vaapi=dir=vflip,") : QString())
-                              .arg(m_output.width())
-                              .arg(m_output.height());
-    AVFilterInOut *outputs = avfilter_inout_alloc();
-    AVFilterInOut *inputs = avfilter_inout_alloc();
-    outputs->name = av_strdup("in");
-    outputs->filter_ctx = m_bufferSource;
-    outputs->pad_idx = 0;
-    outputs->next = nullptr;
-    inputs->name = av_strdup("out");
-    inputs->filter_ctx = m_bufferSink;
-    inputs->pad_idx = 0;
-    inputs->next = nullptr;
-    result = avfilter_graph_parse_ptr(m_graph, chain.toUtf8().constData(), &inputs, &outputs, nullptr);
-    avfilter_inout_free(&inputs);
-    avfilter_inout_free(&outputs);
-    if (result < 0 || (result = avfilter_graph_config(m_graph, nullptr)) < 0)
-        return fail(QStringLiteral("VA-API can't convert the screen: %1").arg(averror(result)));
-
-    AVBufferRef *converted = av_buffersink_get_hw_frames_ctx(m_bufferSink);
-    if (!converted)
-        return fail(QStringLiteral("VA-API can't convert the screen."));
-    return openCodec(settings.codec == VideoCodec::H265 ? "hevc_vaapi" : "h264_vaapi", settings, converted, error);
+    return openCodec(settings.codec == VideoCodec::H265 ? "hevc_vaapi" : "h264_vaapi", settings, m_converter.frames(),
+                     error);
 }
 
 bool VideoEncoder::openSoftware(const Settings &settings, QSize size, QString *error) {
@@ -327,47 +237,17 @@ bool VideoEncoder::send(AVFrame *frame, bool keyframe, std::vector<uint8_t> &out
     }
 }
 
-bool VideoEncoder::encode(const Dmabuf &picture, bool keyframe, int64_t ptsUs, std::vector<uint8_t> &out,
+bool VideoEncoder::encode(const ScreenBuffer &picture, bool keyframe, int64_t ptsUs, std::vector<uint8_t> &out,
                           bool *wasKeyframe) {
-    if (!m_codec || !m_graph || picture.size != m_source)
+    if (!m_codec || !m_converter.isOpen() || picture.size != m_source)
         return false;
-    AVFrame *frame = av_frame_alloc();
-    auto *descriptor = static_cast<AVDRMFrameDescriptor *>(av_mallocz(sizeof(AVDRMFrameDescriptor)));
-    if (!frame || !descriptor) {
-        av_frame_free(&frame);
-        av_free(descriptor);
+    AVFrame *converted = m_converter.convert(picture);
+    if (!converted) {
+        m_error = m_converter.error();
         return false;
     }
-    descriptor->nb_objects = 1;
-    descriptor->objects[0].fd = picture.fd;
-    descriptor->objects[0].size = size_t(picture.offset) + size_t(picture.stride) * size_t(picture.size.height());
-    descriptor->objects[0].format_modifier = picture.modifier;
-    descriptor->nb_layers = 1;
-    descriptor->layers[0].format = picture.format;
-    descriptor->layers[0].nb_planes = 1;
-    descriptor->layers[0].planes[0].object_index = 0;
-    descriptor->layers[0].planes[0].offset = picture.offset;
-    descriptor->layers[0].planes[0].pitch = picture.stride;
-    frame->format = AV_PIX_FMT_DRM_PRIME;
-    frame->width = picture.size.width();
-    frame->height = picture.size.height();
-    frame->hw_frames_ctx = av_buffer_ref(m_drmFrames);
-    frame->data[0] = reinterpret_cast<uint8_t *>(descriptor);
-    frame->buf[0] = av_buffer_create(frame->data[0], sizeof(*descriptor), freeDescriptor, nullptr, 0);
-    frame->pts = ptsUs;
-    int result = av_buffersrc_add_frame_flags(m_bufferSource, frame, AV_BUFFERSRC_FLAG_PUSH);
-    av_frame_free(&frame);
-    if (result < 0) {
-        m_error = QStringLiteral("VA-API can't convert the screen: %1").arg(averror(result));
-        return false;
-    }
-    AVFrame *converted = av_frame_alloc();
-    result = av_buffersink_get_frame(m_bufferSink, converted);
-    bool ok = result == AVERROR(EAGAIN);
-    if (result >= 0)
-        ok = send(converted, keyframe, out, wasKeyframe);
-    else if (!ok)
-        m_error = QStringLiteral("VA-API can't convert the screen: %1").arg(averror(result));
+    converted->pts = ptsUs;
+    const bool ok = send(converted, keyframe, out, wasKeyframe);
     av_frame_free(&converted);
     return ok;
 }

@@ -16,15 +16,18 @@
 #include <cstring>
 
 #include "backend.h"
+#include "heap.h"
 #include "host.h"
 #include "log.h"
 #include "probe.h"
 #include "remoteinput.h"
+#include "remotepicture.h"
 #include "theme.h"
 #include "windowfit.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    heap::share();
     const char *command = argc > 1 ? argv[1] : "";
     // The host has no window: no GUI at all, so it runs as a service.
     if (!std::strcmp(command, "host")) {
@@ -79,6 +82,7 @@ int main(int argc, char *argv[]) {
     Backend backend;
     WindowFit windowFit;
     qmlRegisterType<RemoteInput>("Tailview", 1, 0, "RemoteInput");
+    qmlRegisterType<RemotePicture>("Tailview", 1, 0, "RemotePicture");
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

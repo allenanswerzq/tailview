@@ -27,7 +27,7 @@ class ShortcutInhibitor;
 class RemoteInput : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(QObject *target READ target WRITE setTarget NOTIFY targetChanged)
-    // Where the picture is inside this item, as VideoOutput.contentRect says.
+    // Where the picture is inside this item.
     Q_PROPERTY(QRectF contentRect READ contentRect WRITE setContentRect NOTIFY contentRectChanged)
     // Whether input goes to the host at all.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
