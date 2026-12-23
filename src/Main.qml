@@ -116,6 +116,21 @@ ApplicationWindow {
     // Until the picture comes the keys are still the window's.
     Shortcut { sequence: "Escape"; enabled: win.watching && !win.streaming; onActivated: backend.stop() }
 
+    // Turns while something is awaited, and is gone after. One that is only
+    // hidden while it turns has the window drawn again at every refresh of the
+    // screen from then on, and the window's thread, with the keys, wait for it.
+    component Spinner: Loader {
+        id: spinner
+        property real size: 60
+        property real padding: 6
+        visible: active
+        sourceComponent: BusyIndicator {
+            implicitWidth: spinner.size
+            implicitHeight: spinner.size
+            padding: spinner.padding
+        }
+    }
+
     // The hosts and their displays. Right-to-left languages mirror it; the
     // Translator sets the application's layout direction.
     Item {
@@ -139,13 +154,11 @@ ApplicationWindow {
                     font.weight: Font.DemiBold
                 }
                 Item { Layout.fillWidth: true }
-                BusyIndicator {
+                Spinner {
                     objectName: "searching"
-                    implicitWidth: 28
-                    implicitHeight: 28
+                    active: backend.searching && !win.watching
+                    size: 28
                     padding: 0
-                    running: backend.searching
-                    visible: running
                 }
                 Label {
                     text: qsTr("A adds · R looks again · ? keys")
@@ -369,9 +382,9 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 spacing: 12
 
-                BusyIndicator {
+                Spinner {
                     Layout.alignment: Qt.AlignHCenter
-                    running: parent.visible
+                    active: win.watching && !win.streaming
                 }
                 Label {
                     Layout.alignment: Qt.AlignHCenter
