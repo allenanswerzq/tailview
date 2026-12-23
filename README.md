@@ -86,7 +86,7 @@ While you watch, the host sends a heartbeat twice a second, saying how many pict
 | The connection to *host* is slow | Keys take well longer there and back than this connection's best, or more packets are lost than it usually loses. |
 | *host* is locked | The host's session is locked. |
 
-Keys that come in a burst after a stall are typed spaced as they were pressed, from the time this computer's desktop gave each one, and at least a millisecond apart, so the host's key remapper takes them as typed. None waits more than 1.5 seconds past its arrival.
+The host types each key and click as soon as it comes, in order. Keys that come in a burst after a stall go at least a millisecond apart, as a fast keyboard sends them, so the host's key remapper keeps up; nothing else waits.
 
 Both sides keep a log in `~/.local/state/tailview/`: `viewer.log` on the viewer, `host.log` on the host, which also goes to the service's journal (`journalctl --user -u tailview-host`). Each is kept under 8 MB, with the one before it as `.1`. A session's lines start with the same tag on both computers, the first eight characters of its id, so `grep` for the tag on each to put the two sides together. They say how the connection went (its states, the network path, every change of notice and why, heartbeats that came late, keyframes asked for, resizes and how long they took), what the host's desktop did (locked, unlocked, screens asleep or awake, its own loop held up), and every ten seconds the numbers: pictures, bitrate, packets lost and recovered, round trips, and the keys the host paced or its desktop refused. `TAILVIEW_DEBUG=1` adds Qt's debug messages.
 

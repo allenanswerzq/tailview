@@ -514,7 +514,7 @@ private slots:
         QVERIFY(!protocol::parse(protocol::wheel(0.5, 0.5, 0, 50, 0))->time);
     }
 
-    void keysArriveSpacedAsTheyWereTyped() {
+    void keysGoAsTheyComeAMillisecondApart() {
         using Type = protocol::InputEvent::Type;
         const auto event = [](Type type, protocol::Time time = {}) {
             protocol::InputEvent made;
@@ -525,16 +525,17 @@ private slots:
         };
         const int64_t at = 1000000000;
         {
-            // Typed 50 and 70 ms apart, they all came at once after a stall.
+            // Typed 50 and 70 ms apart, they all came at once after a stall:
+            // a millisecond apart, whenever they were typed.
             InputPacing pacing;
             QCOMPARE(pacing.schedule(event(Type::KeyDown, 1000u), at), at);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1050u), at), at + 50000);
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1120u), at), at + 120000);
-            // One that comes later than its gap goes as it comes.
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1050u), at), at + 1000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1120u), at), at + 2000);
+            // One that comes later goes as it comes.
             QCOMPARE(pacing.schedule(event(Type::KeyUp, 1130u), at + 500000), at + 500000);
         }
         {
-            // Without times, keys go a millisecond apart; moves add nothing.
+            // Without times the same; moves add nothing, and keep their place.
             InputPacing pacing;
             QCOMPARE(pacing.schedule(event(Type::KeyDown), at), at);
             QCOMPARE(pacing.schedule(event(Type::Move), at), at);
@@ -542,21 +543,15 @@ private slots:
             QCOMPARE(pacing.schedule(event(Type::Move), at), at + 1000);
         }
         {
-            // The viewer's clock wraps; a move made before, come late, waits for nothing.
+            // A key moved a millisecond on moves nothing that comes after it
+            // in time, whatever the viewer says of when it happened.
             InputPacing pacing;
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0xfffffff0u), at), at);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp, 0x10u), at), at + 32000);
-            QCOMPARE(pacing.schedule(event(Type::Move, 0x08u), at), at + 32000);
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0x20u), at), at + 48000);
-        }
-        {
-            // A long pause is kept a second long, and nothing goes more than
-            // 1.5 s after it came, though keys stay a millisecond apart.
-            InputPacing pacing;
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0u), at), at);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp, 5000u), at), at + 1000000);
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 5800u), at), at + 1500000);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp, 5801u), at), at + 1501000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 100u), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 100u), at), at + 1000);
+            QCOMPARE(pacing.schedule(event(Type::Move), at + 40000), at + 40000);
+            QCOMPARE(pacing.schedule(event(Type::Move, 400u), at + 300000), at + 300000);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 400u), at + 300000), at + 300000);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 0xfffffff0u), at + 300000), at + 301000);
         }
 
         // Twenty keys at once: the first goes now, the rest in order, a
@@ -594,6 +589,53 @@ private slots:
         QCOMPARE(timed->releases, 1);
         QTest::qWait(30);
         QCOMPARE(timed->events.size(), 21);
+    }
+
+    void inputThatComesOnTimeGoesOnTime() {
+        // A minute of use as the viewer sends it: the pointer moving every
+        // 8 ms and stopping, the move without a time the viewer adds 40 ms
+        // after it stops, and shortcuts of three keys, held and let go. All
+        // of it comes as quickly as the network carries it, give or take
+        // 3 ms, so none of it should wait for anything but the millisecond
+        // between keys.
+        using Type = protocol::InputEvent::Type;
+        const auto event = [](Type type, protocol::Time time, const QByteArray &code = {}) {
+            protocol::InputEvent made;
+            made.type = type;
+            made.code = code;
+            made.time = time;
+            return made;
+        };
+        InputPacing pacing;
+        const int64_t base = 1000000000;
+        uint32_t ms = 5000;
+        uint32_t seed = 1;
+        const auto jitterUs = [&seed] {
+            seed = seed * 1103515245u + 12345u;
+            return int64_t((seed >> 8) % 3000);
+        };
+        int64_t worstUs = 0;
+        int sent = 0;
+        const auto send = [&](const protocol::InputEvent &made, uint32_t madeMs) {
+            const int64_t arrival = base + int64_t(madeMs) * 1000 + 2000 + jitterUs();
+            worstUs = std::max(worstUs, pacing.schedule(made, arrival) - arrival);
+            ++sent;
+        };
+        while (ms < 65000) {
+            for (int i = 0; i < 25; ++i, ms += 8)
+                send(event(Type::Move, ms), ms);
+            send(event(Type::Move, {}), ms + 40);
+            ms += 300;
+            const QList<QByteArray> chord = {"MetaLeft", "ShiftLeft", "Digit3"};
+            for (const QByteArray &code : chord)
+                send(event(Type::KeyDown, ms, code), ms);
+            ms += 90;
+            for (auto code = chord.rbegin(); code != chord.rend(); ++code)
+                send(event(Type::KeyUp, ms, *code), ms);
+            ms += 250;
+        }
+        QVERIFY(sent > 2000);
+        QVERIFY2(worstUs <= 6000, qPrintable(QStringLiteral("held %1 ms").arg(worstUs / 1000.0)));
     }
 
     void theLinkSaysWhatIsWrong() {

@@ -23,8 +23,8 @@ constexpr quint32 kXkbOffset = 8;
 // loses the keys.
 constexpr int kKeyboardPollMs = 100;
 
-// When the desktop says the input happened, which the host spaces keys by;
-// none for one made up here.
+// When the desktop says the input happened, which the host measures how late
+// input comes by; none for one made up here.
 protocol::Time when(const QInputEvent *event) {
     return event->timestamp() ? protocol::Time(uint32_t(event->timestamp())) : std::nullopt;
 }

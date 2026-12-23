@@ -10,28 +10,16 @@ bool InputPacing::isPress(const protocol::InputEvent &event) {
 }
 
 int64_t InputPacing::schedule(const protocol::InputEvent &event, int64_t arrivalUs) {
-    int64_t gapUs = 0;
-    if (event.time) {
-        if (m_lastTime) {
-            // Wrapping, and unordered moves that come after newer events.
-            const int32_t ms = int32_t(*event.time - *m_lastTime);
-            gapUs = std::clamp<int64_t>(int64_t(ms) * 1000, 0, m_limits.maxGapUs);
-            if (ms > 0)
-                m_lastTime = event.time;
-        } else {
-            m_lastTime = event.time;
-        }
+    int64_t at = arrivalUs;
+    if (m_started)
+        at = std::max(at, m_lastUs);
+    if (isPress(event)) {
+        if (m_pressed)
+            at = std::max(at, m_lastPressUs + m_limits.minGapUs);
+        m_pressed = true;
+        m_lastPressUs = at;
     }
-    const int64_t least = isPress(event) ? m_limits.minGapUs : 0;
-    gapUs = std::max(gapUs, least);
-    if (!m_started) {
-        m_started = true;
-        m_lastUs = arrivalUs;
-        return arrivalUs;
-    }
-    int64_t at = std::max(arrivalUs, m_lastUs + gapUs);
-    at = std::min(at, arrivalUs + m_limits.maxLagUs);
-    at = std::max(at, m_lastUs + least);
+    m_started = true;
     m_lastUs = at;
     return at;
 }
@@ -39,7 +27,8 @@ int64_t InputPacing::schedule(const protocol::InputEvent &event, int64_t arrival
 void InputPacing::reset() {
     m_started = false;
     m_lastUs = 0;
-    m_lastTime.reset();
+    m_pressed = false;
+    m_lastPressUs = 0;
 }
 
 PacedInput::PacedInput(std::unique_ptr<InputSink> input, QObject *parent)

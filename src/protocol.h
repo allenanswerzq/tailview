@@ -19,7 +19,7 @@ enum Modifier : uint8_t { Shift = 1, Control = 2, Alt = 4, Meta = 8 };
 enum WheelFlag : uint8_t { WheelPixels = 1, WheelHasPosition = 2, WheelNotches = 4 };
 
 // When the viewer's desktop says the input happened, in its own milliseconds
-// (any clock, wrapping): the host spaces keys as they were typed with it. It
+// (any clock, wrapping): the host measures how late input comes with it. It
 // goes at a message's end, where a host before it reads nothing.
 using Time = std::optional<uint32_t>;
 

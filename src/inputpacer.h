@@ -1,13 +1,17 @@
 #pragma once
 
-// Keys and clicks handed to the desktop no faster than a person, or a
-// keyboard, makes them. A connection that stalls delivers what was typed
-// meanwhile all at once; typed on in a burst, keys come too close together
-// for a key remapper's timing (a tap that was a hold), or faster than it
-// reads them (Kanata drops them, and stops). So each event goes on after the
-// one before by as long as the viewer saw between them, and keys and buttons
-// a millisecond apart at least, as a 1000 Hz keyboard reports. Nothing waits
-// that came in time: an event goes on no sooner than it arrives.
+// Keys and clicks handed to the desktop as soon as they come, in the order
+// they came, and keys and buttons a millisecond apart at least, as a 1000 Hz
+// keyboard reports them. A connection that stalls delivers what was typed
+// meanwhile all at once, faster than a key remapper reads it (Kanata drops
+// such keys, and stops); a millisecond apart, it keeps up.
+//
+// Nothing else waits. Replaying the gaps the viewer saw between events held
+// every event behind the one before, so any push, a key moved a millisecond
+// on or a move the viewer adds without a time, was carried by everything
+// after it until the person stopped for over a second: about a second late
+// in a minute of shortcuts. When the viewer says an event happened only
+// measures how late messages come, for the log.
 
 #include <QObject>
 #include <QTimer>
@@ -23,17 +27,13 @@ public:
     struct Limits {
         // Between two keys or buttons, at the least.
         int64_t minGapUs = 1000;
-        // A pause kept as it was, at the most: a held key replayed late
-        // stays held, but not for seconds.
-        int64_t maxGapUs = 1000000;
-        // How far behind its arrival an event may go; past it, gaps shrink.
-        int64_t maxLagUs = 1500000;
     };
     InputPacing() = default;
     explicit InputPacing(Limits limits) : m_limits(limits) {}
 
-    // When the event goes on, on the clock arrivalUs is on; never before the
-    // one scheduled before it.
+    // When the event goes on, on the clock arrivalUs is on: when it came, or
+    // after the one scheduled before it, or a millisecond after the last key
+    // or button if it is one.
     int64_t schedule(const protocol::InputEvent &event, int64_t arrivalUs);
     void reset();
     const Limits &limits() const { return m_limits; }
@@ -43,7 +43,8 @@ private:
     Limits m_limits;
     bool m_started = false;
     int64_t m_lastUs = 0;
-    protocol::Time m_lastTime;
+    bool m_pressed = false;
+    int64_t m_lastPressUs = 0;
 };
 
 class PacedInput : public QObject, public InputSink {
