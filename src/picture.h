@@ -22,6 +22,8 @@ public:
     Picture &operator=(const Picture &) = delete;
 
     QSize size() const;
+    // As the decoder made it.
+    const AVFrame *frame() const { return m_frame; }
     // The frame's planes as dmabufs (AV_PIX_FMT_DRM_PRIME), or null when it
     // isn't in the GPU's memory or the driver doesn't hand it out.
     const AVFrame *dmabuf() const { return m_dmabuf; }

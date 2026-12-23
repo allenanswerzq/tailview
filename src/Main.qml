@@ -8,9 +8,11 @@ ApplicationWindow {
     id: win
     width: 960
     height: 640
-    // Smaller while watching, so the window can take a wide picture's shape.
-    minimumWidth: watching ? 320 : 560
-    minimumHeight: watching ? 180 : 400
+    // Small enough for a wide picture's shape, and always the same: when the
+    // least grows past what a tile gives the window, or changes in two steps,
+    // Qt makes the window larger than its tile.
+    minimumWidth: 320
+    minimumHeight: 180
     visible: true
     title: watching && backend.displayName !== "" ? backend.hostName + " · " + backend.displayName : "Tailview"
     color: watching ? "black" : theme.background
@@ -81,7 +83,7 @@ ApplicationWindow {
     }
 
     // For the log, should the window be what went wrong.
-    onVisibilityChanged: if (watching) backend.note("Window " + ["hidden", "shown", "windowed", "minimized", "maximized", "full screen"][visibility])
+    onVisibilityChanged: if (watching) backend.note("Window " + ["hidden", "shown", "windowed", "minimized", "maximized", "full screen"][win.visibility])
     onActiveChanged: if (watching) backend.note(active ? "Window has the keyboard" : "Window lost the keyboard")
 
     onWatchingChanged: {
@@ -131,6 +133,39 @@ ApplicationWindow {
         }
     }
 
+    // What goes over the picture. When the picture is on a surface over the
+    // window, this goes in a small window over that one, which takes no input.
+    component Above: Item {
+        id: above
+        property bool lifted
+        property bool shown
+        default property alias content: held.data
+        readonly property Item place: loader.item ? loader.item.window.contentItem : above
+        visible: shown
+
+        Item {
+            id: held
+            parent: above.place
+            anchors.fill: parent
+        }
+        Loader {
+            id: loader
+            anchors.fill: parent
+            active: above.lifted && above.shown
+            sourceComponent: WindowContainer {
+                window: Window {
+                    flags: Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+                    color: "transparent"
+
+                    Material.theme: above.Material.theme
+                    Material.accent: above.Material.accent
+                    Material.background: above.Material.background
+                    Material.foreground: above.Material.foreground
+                }
+            }
+        }
+    }
+
     // The hosts and their displays. Right-to-left languages mirror it; the
     // Translator sets the application's layout direction.
     Item {
@@ -161,6 +196,9 @@ ApplicationWindow {
                     padding: 0
                 }
                 Label {
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
+                    elide: Text.ElideRight
                     text: qsTr("A adds · R looks again · ? keys")
                     color: theme.colors.muted
                 }
@@ -368,15 +406,19 @@ ApplicationWindow {
             onDroppedWhileStalled: count => win.toast(qsTr("%n keys and clicks made while the connection stalled were left out", "", count))
         }
 
-        Rectangle {
-            objectName: "connecting"
+        Above {
             anchors.centerIn: parent
-            visible: win.watching && !win.streaming
+            lifted: picture.lifted
+            shown: win.watching && !win.streaming
             width: connectingColumn.implicitWidth + 48
             height: connectingColumn.implicitHeight + 40
-            radius: theme.radius
-            color: theme.background
 
+            Rectangle {
+                objectName: "connecting"
+                anchors.fill: parent
+                radius: theme.radius
+                color: theme.background
+            }
             ColumnLayout {
                 id: connectingColumn
                 anchors.centerIn: parent
@@ -400,16 +442,21 @@ ApplicationWindow {
             }
         }
 
-        Rectangle {
-            objectName: "stats"
+        Above {
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.margins: 12
-            visible: win.showStats && win.streaming
+            lifted: picture.lifted
+            shown: win.showStats && win.streaming
             width: statsLabel.implicitWidth + 24
             height: statsLabel.implicitHeight + 20
-            radius: theme.radius
-            color: Qt.rgba(0, 0, 0, 0.7)
+
+            Rectangle {
+                objectName: "stats"
+                anchors.fill: parent
+                radius: theme.radius
+                color: Qt.rgba(0, 0, 0, 0.7)
+            }
 
             Label {
                 id: statsLabel
@@ -431,19 +478,24 @@ ApplicationWindow {
             }
         }
 
-        Rectangle {
+        Above {
             id: linkChip
-            objectName: "link"
             anchors.top: parent.top
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.topMargin: 16
-            visible: win.streaming && backend.link !== ""
+            lifted: picture.lifted
+            shown: win.streaming && backend.link !== ""
             width: Math.min(parent.width - 48, linkColumn.implicitWidth + 32)
             height: linkColumn.implicitHeight + 20
-            radius: theme.radius
-            color: theme.background
-            border.color: backend.link === "stalled" || backend.link === "pictureLost" ? theme.colors.red
-                                                                                      : theme.colors.yellow
+
+            Rectangle {
+                objectName: "link"
+                anchors.fill: parent
+                radius: theme.radius
+                color: theme.background
+                border.color: backend.link === "stalled" || backend.link === "pictureLost" ? theme.colors.red
+                                                                                          : theme.colors.yellow
+            }
 
             ColumnLayout {
                 id: linkColumn
@@ -476,27 +528,32 @@ ApplicationWindow {
             }
         }
 
-        Rectangle {
-            id: toastBox
-            objectName: "toast"
+        Above {
             anchors.top: linkChip.visible ? linkChip.bottom : parent.top
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.topMargin: linkChip.visible ? 8 : 16
+            lifted: picture.lifted
+            shown: toastBox.opacity > 0
             width: Math.min(parent.width - 48, toastLabel.implicitWidth + 32)
             height: toastLabel.implicitHeight + 20
-            radius: theme.radius
-            color: theme.background
-            opacity: 0
-            visible: opacity > 0
-            Behavior on opacity { NumberAnimation { duration: 200 } }
 
-            Label {
-                id: toastLabel
+            Rectangle {
+                id: toastBox
+                objectName: "toast"
                 anchors.fill: parent
-                anchors.margins: 10
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-                wrapMode: Text.Wrap
+                radius: theme.radius
+                color: theme.background
+                opacity: 0
+                Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                Label {
+                    id: toastLabel
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    wrapMode: Text.Wrap
+                }
             }
             Timer {
                 id: toastTimer

@@ -21,6 +21,8 @@ extern "C" {
 #include <libavutil/hwcontext_drm.h>
 }
 
+#include "picturesurface.h"
+
 namespace {
 
 constexpr int kPlanes = 3;
@@ -382,27 +384,96 @@ private:
 
 } // namespace
 
+void RemotePicture::chooseDrawing() {
+    // Whoever says how Qt Quick should draw is asking for that.
+    if (qEnvironmentVariableIsSet("QT_QUICK_BACKEND") || qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        return;
+    if (PictureSurface::possible())
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+}
+
 RemotePicture::RemotePicture(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
 }
 
+RemotePicture::~RemotePicture() = default;
+
 void RemotePicture::show(PicturePointer picture) {
     const QSize before = sourceSize();
     m_picture = std::move(picture);
-    if (sourceSize() != before)
+    // The item takes the picture's shape before the picture is placed in it.
+    if (sourceSize() != before) {
+        m_reshaping = true;
         emit sourceSizeChanged();
+        m_reshaping = false;
+    }
+    present();
+}
+
+void RemotePicture::geometryChange(const QRectF &now, const QRectF &before) {
+    QQuickItem::geometryChange(now, before);
+    if (!m_reshaping)
+        present();
+}
+
+void RemotePicture::itemChange(ItemChange change, const ItemChangeData &data) {
+    QQuickItem::itemChange(change, data);
+    if (change == ItemSceneChange) {
+        m_surface.reset();
+        if (data.window && QQuickWindow::sceneGraphBackend() == QLatin1String("software")
+            && PictureSurface::possible())
+            m_surface = std::make_unique<PictureSurface>(data.window);
+    }
+    if (change == ItemSceneChange || change == ItemVisibleHasChanged)
+        present();
+}
+
+// To the desktop where it takes the picture, to the scene graph otherwise.
+void RemotePicture::present() {
+    if (m_surface) {
+        const bool there = m_picture && isVisible() && width() > 0 && height() > 0;
+        if (there && m_surface->show(m_picture, mapRectToScene(boundingRect()))) {
+            if (m_way != Way::Surface)
+                update();
+            setWay(Way::Surface);
+            return;
+        }
+        m_surface->hide();
+        if (m_way == Way::Surface)
+            setWay(Way::None);
+    }
     update();
+}
+
+void RemotePicture::setWay(Way way) {
+    if (way == m_way)
+        return;
+    const bool wasLifted = lifted();
+    m_way = way;
+    if (way != Way::None) {
+        const QString where = way == Way::Surface ? QStringLiteral("where the GPU decoded them, by the desktop")
+            : way == Way::Dmabuf                  ? QStringLiteral("where the GPU decoded them")
+            : way == Way::Upload                  ? QStringLiteral("copies in the GPU's memory")
+                                                  : QStringLiteral("copies in RGB");
+        // This may be the scene graph's thread.
+        QMetaObject::invokeMethod(this, [this, where] { emit drawnFrom(where); }, Qt::QueuedConnection);
+    }
+    if (lifted() != wasLifted)
+        emit liftedChanged();
 }
 
 // The GUI thread waits while this runs on the scene graph's.
 QSGNode *RemotePicture::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
+    if (m_way == Way::Surface) {
+        delete old;
+        return nullptr;
+    }
     if (!m_picture || width() <= 0 || height() <= 0) {
         delete old;
         m_way = Way::None;
         return nullptr;
     }
-    const Way before = m_way;
-    m_way = Way::Image;
+    Way way = Way::Image;
     if (window()->rendererInterface()->graphicsApi() == QSGRendererInterface::OpenGL) {
         auto *node = dynamic_cast<PictureNode *>(old);
         if (!node)
@@ -410,14 +481,14 @@ QSGNode *RemotePicture::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         if (m_dmabufs && m_picture->dmabuf()) {
             m_dmabufs = node->takeDmabuf(m_picture);
             if (m_dmabufs)
-                m_way = Way::Dmabuf;
+                way = Way::Dmabuf;
         }
-        if (m_way == Way::Image && m_uploads) {
+        if (way == Way::Image && m_uploads) {
             m_uploads = node->takeMemory(m_picture);
             if (m_uploads)
-                m_way = Way::Upload;
+                way = Way::Upload;
         }
-        if (m_way == Way::Image) {
+        if (way == Way::Image) {
             if (node != old)
                 delete node;
         } else {
@@ -428,7 +499,7 @@ QSGNode *RemotePicture::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
             node->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
         }
     }
-    if (m_way == Way::Image) {
+    if (way == Way::Image) {
         auto *image = dynamic_cast<QSGImageNode *>(old);
         if (!image) {
             delete old;
@@ -439,12 +510,6 @@ QSGNode *RemotePicture::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         image->setTexture(window()->createTextureFromImage(m_picture->toImage(), QQuickWindow::TextureIsOpaque));
         image->setRect(boundingRect());
     }
-    if (m_way != before) {
-        const QString where = m_way == Way::Dmabuf ? QStringLiteral("where the GPU decoded them")
-            : m_way == Way::Upload                 ? QStringLiteral("copies in the GPU's memory")
-                                                   : QStringLiteral("copies in RGB");
-        QMetaObject::invokeMethod(this, [this, where] { emit drawnFrom(where); }, Qt::QueuedConnection);
-    }
+    setWay(way);
     return old;
 }
-

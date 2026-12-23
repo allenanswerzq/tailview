@@ -557,6 +557,10 @@ def main():
     finally:
         test.teardown()
     (Path(args.out) / "windows.json").write_text(json.dumps(test.results, indent=1, default=str))
+    # Two desktops may show the pictures in different ways: say which was tried.
+    log = Path(args.out) / "state/tailview/viewer.log"
+    for how in sorted(set(re.findall(r"The pictures are drawn .*", log.read_text() if log.exists() else ""))):
+        print(how, flush=True)
     bad = [r for r in test.results if not r["ok"]]
     print(f"{len(test.results) - len(bad)} of {len(test.results)} checks passed", flush=True)
     sys.exit(code or (1 if bad else 0))

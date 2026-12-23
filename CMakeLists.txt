@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.10 LANGUAGES C CXX)
+project(tailview VERSION 0.1.11 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,8 +18,8 @@ find_package(PkgConfig REQUIRED)
 # can't give.
 pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
 
-# The viewer draws a picture from where the GPU decoded it: EGL makes the
-# dmabufs textures.
+# The viewer shows a picture from where the GPU decoded it. Where the desktop
+# doesn't, OpenGL does: EGL makes the dmabufs textures.
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl libdrm)
 
 # The host side: screens captured into GPU buffers (gbm, libdrm), keys typed
@@ -28,8 +28,9 @@ pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl libdrm)
 pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon libva)
 
 # Wayland protocols. The viewer asks Hyprland to pass Super chords on to the
-# remote desktop (keyboard-shortcuts-inhibit), and to move the pointer where
-# that one's went (pointer-warp); the host copies its screens
+# remote desktop (keyboard-shortcuts-inhibit), to move the pointer where that
+# one's went (pointer-warp), and to show the pictures as the GPU decoded them
+# (linux-dmabuf, viewporter, color-representation); the host copies its screens
 # (wlr-screencopy into linux-dmabuf buffers) and types and points on them
 # (virtual keyboard and pointer). The wlroots ones live in protocols/.
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
@@ -39,6 +40,8 @@ set(protocol_sources)
 foreach(xml
     ${WAYLAND_PROTOCOLS_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml
     ${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml
+    ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
+    ${WAYLAND_PROTOCOLS_DIR}/staging/color-representation/color-representation-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/pointer-warp-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/wlr-screencopy-unstable-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml

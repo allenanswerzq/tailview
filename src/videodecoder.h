@@ -37,6 +37,10 @@ public:
         QSize size;
     };
 
+    // An empty picture as the GPU leaves those it decodes, or none when it
+    // doesn't decode both codecs a host sends. Opens the GPU to see.
+    static PicturePointer gpuPicture();
+
     explicit VideoDecoder(QObject *parent = nullptr);
     ~VideoDecoder() override;
 

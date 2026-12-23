@@ -1,12 +1,16 @@
 #include "videodecoder.h"
 
+#include <algorithm>
 #include <chrono>
+#include <vector>
 
 #include "remotepicture.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include <va/va.h>
 }
 
 namespace {
@@ -20,6 +24,38 @@ AVPixelFormat pickHardware(AVCodecContext *, const AVPixelFormat *formats) {
 }
 
 } // namespace
+
+PicturePointer VideoDecoder::gpuPicture() {
+    AVBufferRef *device = nullptr;
+    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0) < 0)
+        return nullptr;
+    const auto *context = reinterpret_cast<const AVHWDeviceContext *>(device->data);
+    VADisplay display = static_cast<const AVVAAPIDeviceContext *>(context->hwctx)->display;
+    const auto decodes = [display](VAProfile profile) {
+        std::vector<VAEntrypoint> ways(size_t(vaMaxNumEntrypoints(display)));
+        int count = 0;
+        return vaQueryConfigEntrypoints(display, profile, ways.data(), &count) == VA_STATUS_SUCCESS
+            && std::find(ways.begin(), ways.begin() + count, VAEntrypointVLD) != ways.begin() + count;
+    };
+    PicturePointer picture;
+    if (decodes(VAProfileH264High) && decodes(VAProfileHEVCMain)) {
+        AVBufferRef *pool = av_hwframe_ctx_alloc(device);
+        AVFrame *frame = av_frame_alloc();
+        if (pool && frame) {
+            auto *frames = reinterpret_cast<AVHWFramesContext *>(pool->data);
+            frames->format = AV_PIX_FMT_VAAPI;
+            frames->sw_format = AV_PIX_FMT_NV12;
+            frames->width = 1280;
+            frames->height = 720;
+            if (av_hwframe_ctx_init(pool) == 0 && av_hwframe_get_buffer(pool, frame, 0) == 0)
+                picture = std::make_shared<Picture>(frame);
+        }
+        av_frame_free(&frame);
+        av_buffer_unref(&pool);
+    }
+    av_buffer_unref(&device);
+    return picture;
+}
 
 VideoDecoder::VideoDecoder(QObject *parent) : QObject(parent) {
     m_thread = std::thread([this] { run(); });

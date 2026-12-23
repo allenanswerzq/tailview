@@ -72,6 +72,10 @@ int main(int argc, char *argv[]) {
     Log::line(QStringLiteral("tailview %1 starting; this log is %2").arg(app.applicationVersion(), Log::path()));
 
     QQuickStyle::setStyle("Material");
+    // The window is flat: with OpenGL, it needs no depth of each pixel, which
+    // takes as much memory as the window itself.
+    qputenv("QSG_NO_DEPTH_BUFFER", "1");
+    RemotePicture::chooseDrawing();
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
