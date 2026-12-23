@@ -22,6 +22,7 @@
 #include "hyprland.h"
 #include "kernelkeyboard.h"
 #include "log.h"
+#include "pointerwatch.h"
 #include "screencapture.h"
 #include "videoencoder.h"
 #include "virtualscreens.h"
@@ -39,6 +40,8 @@ void stopSignal(int) {
 // monitor's rule, in a frame or two.
 constexpr int kHyprlandLimitMs = 5000;
 constexpr int kShowLimitMs = 5000;
+// A viewer moved the pointer too lately to say who has it where: ask again.
+constexpr int kPointerAgainMs = 120;
 
 void say(const QString &line) {
     Log::line(line);
@@ -215,6 +218,14 @@ int runHost(const QStringList &arguments) {
         say(error);
         return 1;
     }
+    PointerWatch pointerWatch(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
+    QObject::connect(server.get(), &HostServer::keyPressed, &pointerWatch, &PointerWatch::keyPressed);
+    QObject::connect(&pointerWatch, &PointerWatch::seen, server.get(),
+                     [&server, &pointerWatch](const QPointF &pointer, const QHash<QString, QRectF> &screens) {
+                         if (!server->pointerSeen(pointer, screens))
+                             pointerWatch.lookAgain(kPointerAgainMs);
+                     });
+    pointerWatch.start();
     if (options.tailscale.isEmpty() && TailnetGuard::findTailscale().isEmpty())
         say(QStringLiteral("No tailscale command here: every viewer will be turned away."));
     QObject::connect(&desktop, &Desktop::lost, qApp, [] {

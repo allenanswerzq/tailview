@@ -92,6 +92,11 @@ struct ScreenSource::Private {
     bool finished = false;
     int64_t intervalUs = 16667;
     int64_t lastFrameUs = 0;
+    // When to ask for the next copy. The desktop copies as it draws, so a
+    // copy asked for just after it drew waits for the frame after: asking a
+    // whole frame after the last came missed every other one, and a screen
+    // at 60 Hz came at 30.
+    int64_t dueUs = 0;
     int64_t encodeUs = 0;
     int64_t retryAtUs = 0;
     int failures = 0;
@@ -268,15 +273,19 @@ struct ScreenSource::Private {
         failures = 0;
         const int64_t now = nowUs();
         lastFrameUs = now;
+        // A frame after the last was due, which holds a faster screen to the
+        // rate asked for, and half a frame from now at the soonest, in time
+        // for the next one of a screen at that rate.
+        dueUs = std::max(dueUs + intervalUs, now + intervalUs / 2);
         // This copy, before the next one starts filling in what describes it.
         const QSize size = frameSize;
         const uint32_t format = frameFormat;
         const bool flipped = frameFlipped;
         const Slot slot = buffers[frameSlot];
-        // An encode slower than a frame would hold up the next copy: ask for
-        // it first, so the compositor copies while the GPU encodes. The next
+        // An encode still going when the next copy is due would hold it up:
+        // ask first, so the compositor copies while the GPU encodes. The next
         // copy goes into another buffer.
-        if (encodeUs >= intervalUs && !stopping) {
+        if (now + encodeUs >= dueUs && !stopping) {
             capture();
             wl_display_flush(display);
         }
@@ -320,7 +329,7 @@ struct ScreenSource::Private {
         pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {wake, POLLIN, 0}};
         while (!stopping) {
             const int64_t now = nowUs();
-            const int64_t due = std::max(lastFrameUs + intervalUs, retryAtUs);
+            const int64_t due = std::max(dueUs, retryAtUs);
             if (!frame && (now >= due || lastFrameUs == 0))
                 capture();
             while (wl_display_prepare_read(display) != 0)

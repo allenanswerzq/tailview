@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import socket
 
@@ -35,7 +36,13 @@ REMAPPER_NEWS = re.compile(r"error|warn|panic|exited|failed|restart|starting|kil
 
 class Hyprland:
     def __init__(self):
-        self.folder = self._find()
+        # It can be too busy to answer for a moment, as when a screen comes or goes.
+        deadline = time.time() + 5
+        while not (folder := self._find()):
+            if time.time() > deadline:
+                raise RuntimeError("no running Hyprland answers")
+            time.sleep(0.1)
+        self.folder = folder
         self.lua = self.request("eval return 1").strip() == "ok"
 
     @staticmethod
@@ -56,12 +63,22 @@ class Hyprland:
                 return folder
             except OSError:
                 continue
-        raise RuntimeError("no running Hyprland found under " + root)
+        return None
 
     def request(self, command):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(5)
-            s.connect(os.path.join(self.folder, ".socket.sock"))
+            # Ten may wait to be answered; a screen that comes or goes has scripts of the desktop's own
+            # fill the queue for a moment.
+            deadline = time.time() + 5
+            while True:
+                try:
+                    s.connect(os.path.join(self.folder, ".socket.sock"))
+                    break
+                except BlockingIOError:
+                    if time.time() > deadline:
+                        raise
+                    time.sleep(0.01)
             s.sendall(command.encode())
             chunks = []
             while True:
@@ -148,6 +165,7 @@ class Agent:
     def __init__(self):
         self.hypr = Hyprland()
         self.dir = os.environ.get("TVSTRESS_DIR", HERE)
+        self.watch = None
 
     # Looking.
 
@@ -210,6 +228,9 @@ class Agent:
         monitor = req.get("monitor")
         busy = []
         for level, items in ((layers.get(monitor) or {}).get("levels") or {}).items():
+            # What lies under the windows, such as a wallpaper, takes no keys from them.
+            if int(level) < 2:
+                continue
             for layer in items:
                 if layer.get("namespace") not in PASSIVE_LAYERS:
                     busy.append(layer.get("namespace"))
@@ -351,6 +372,89 @@ class Agent:
                 lines += [line for line in out.splitlines()
                           if not line.startswith("-- ") and REMAPPER_NEWS.search(line) and line not in lines]
         return sorted(lines)[-int(req.get("lines", 40)):]
+
+    # Watching, for windows.py: what changed on the desktop, and when.
+
+    def op_watch_start(self, req):
+        """Notes every change of the windows, the focus, the pointer and a monitor's workspace, as it happens."""
+        self.op_watch_stop({})
+        self.watch = {"on": True, "entries": [], "slowest": 0.0}
+        threading.Thread(target=self._watch, args=(self.watch, req["monitor"]), daemon=True).start()
+        deadline = time.time() + 5
+        while not self.watch["entries"] and time.time() < deadline:
+            time.sleep(0.01)
+        return len(self.watch["entries"])
+
+    def _watch(self, watch, monitor):
+        h, before = self.hypr, None
+        while watch["on"]:
+            began = time.time()
+            try:
+                clients = h.json("clients")
+                active = (h.json("activewindow") or {}).get("address")
+                cursor = h.json("cursorpos")
+                screen = next((m for m in h.json("monitors") if m["name"] == monitor), {})
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+            now = {"windows": {c["address"]: [c["at"], c["size"], workspace_name(c.get("workspace", {}))]
+                               for c in clients},
+                   "active": active, "cursor": [cursor["x"], cursor["y"]],
+                   "workspace": workspace_name(screen.get("activeWorkspace", {})),
+                   "screen": screen and [screen["x"], screen["y"], screen["width"] / screen["scale"],
+                                        screen["height"] / screen["scale"]]}
+            watch["slowest"] = max(watch["slowest"], time.time() - began)
+            if now != before:
+                before = now
+                watch["entries"].append(dict(now, t=time.time(), n=len(watch["entries"])))
+            time.sleep(0.002)
+
+    def op_watch_read(self, req):
+        entries = self.watch["entries"]
+        return entries[-1:] if req.get("last") else entries[int(req["after"]) + 1:]
+
+    def op_watch_stop(self, req):
+        """Ends the watch; the longest the desktop took to answer, in seconds."""
+        if self.watch:
+            self.watch["on"] = False
+            return self.watch["slowest"]
+
+    def op_launch(self, req):
+        """Opens a terminal that runs one of the programs in show.py on a monitor, with the keys going to it unless focus is false."""
+        name = req["name"]
+        cls = SINK_PREFIX + name
+        command = f"alacritty --class {cls} -e python3 {os.path.join(self.dir, 'show.py')} {name}"
+        self.op_focus_monitor({"monitor": req["monitor"]})
+        self.hypr.dispatch(f"hl.dsp.exec_cmd({quoted(command)})", "exec " + command)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            for c in self.hypr.json("clients"):
+                if c.get("class") == cls:
+                    if req.get("focus", True):
+                        self.op_focus_window({"address": c["address"]})
+                    return {"address": c["address"], "at": c["at"], "size": c["size"]}
+            time.sleep(0.05)
+        raise RuntimeError(f"no {cls} window appeared")
+
+    def op_close(self, req):
+        for c in self.hypr.json("clients"):
+            if c.get("class") == SINK_PREFIX + req["name"]:
+                self.op_close_window({"address": c["address"]})
+
+    def op_window(self, req):
+        for c in self.hypr.json("clients"):
+            if c["address"] == req["address"]:
+                return {"at": c["at"], "size": c["size"], "title": c.get("title")}
+
+    def op_thumb(self, req):
+        """The monitor's picture, small, as a PPM in hex."""
+        env = dict(os.environ)
+        env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+        out = subprocess.run(["grim", "-t", "ppm", "-s", "0.25", "-o", req["monitor"], "-"], capture_output=True,
+                             env=env, timeout=10)
+        if out.returncode != 0:
+            raise RuntimeError("grim: " + out.stderr.decode(errors="replace").strip())
+        return out.stdout.hex()
 
     def op_cleanup(self, req):
         closed = []

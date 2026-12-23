@@ -109,10 +109,56 @@ lost, and 2 when the run could not start or had to stop.
   Hyprland, the lock, held keys, the terminals and the journal, and sends no
   input.
 - sink.py: the logging terminal program, run on both machines
+- windows.py: the window test, below; show.py is what it has terminals on the
+  host show
 - wlinput.py: a keyboard and pointer for a Wayland display in plain Python.
   It uses the compositor's own keymap, so keys arrive as a real keyboard's
   would.
 - badlink.py: the bad network test, below
+
+## Moving windows about
+
+stress.py leaves the host's own shortcuts alone. windows.py presses them:
+
+    tests/stress/windows.py --host HOST \
+        --display wayland-agent-NNN --seconds 60 --restart
+
+For --seconds it snaps, focuses and sends away windows, changes workspace,
+points and types, mixed, with only the short gaps a busy person leaves. A
+watcher on the host notes when each thing happened there. Then it goes
+through these, one after the other:
+
+- 40 snaps, 11 a second
+- windows dragged with Alt and the pointer, which have to stay under it
+- focus shortcuts with the pointer resting on the other window: the keys have
+  to stay where the shortcut put them, also after a nudge, a click and a
+  scroll, and the pointer here has to be where the host's is
+- new windows, which have to keep the keys
+- the last picture, compared with the host's screen
+- the time from a key to the picture that shows it, less the time this test
+  takes to look
+- how many pictures a second come while the screen never stops changing
+
+It fails when a shortcut did nothing, was undone, or came later than
+--late-ms, when shortcuts come later at the end than at the start, when typed
+text is lost, when the host's desktop stops answering for half a second, or
+when the pictures come later than --seen-ms or fewer than --fps a second. The
+last one depends on the host's GPU and on what else it draws, such as an
+animated wallpaper; 40 is more than a host that misses every other frame of a
+60 Hz screen can reach. --restart then restarts the host's service, expects
+the viewer to come back by itself, and does it all again. --only runs some of
+the parts, --viewer tries another build of the viewer, and --seed repeats a
+run's choices.
+
+The shortcuts are those of the moonpie desktop: Super+Shift+J and K snap,
+Super+B then H, J, K or L focuses, and Super+B or Super+Shift with a number
+changes workspace. The records, with windows.json for the results, go to
+~/.local/state/tailview-stress/windows-DATE-TIME/.
+
+An agent display ignores a viewer that asks to move the pointer, so there the
+part with the resting pointer fails after the nudge. Run it in a Hyprland of
+its own instead, nested in the agent display with a folder of its own as
+XDG_RUNTIME_DIR, and pass --display that one's WAYLAND_DISPLAY.
 
 ## A bad network
 
@@ -120,9 +166,10 @@ badlink.py makes the connection to a host bad on purpose and checks that
 the viewer notices and gets over it. It runs `tailview probe`, which has
 the host make a screen and types nothing, finds the port the host's side of
 that one session uses, and has `tc netem` on the host delay or drop what
-the host sends from that port only, in phases: fine, 300 ms slower,
-blackouts of 3 and 4 seconds, and one of 12. It checks that the viewer said
-the link was slow while it was, that the short blackouts showed as stalls
+the host sends from that port only, in phases: fine, 4% of packets lost, 300
+ms slower, blackouts of 3 and 4 seconds, and one of 12. It checks that the
+viewer had nothing to say about the lost packets, which come again, that it
+said the link was slow while it was, that the short blackouts showed as stalls
 and passed without starting the session over or being taken for slowness
 after, and that the long one showed as a stall, started the session over,
 and watched again. Whatever happens, the host's network is put back as it

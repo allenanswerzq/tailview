@@ -9,6 +9,7 @@
 #include "backend.h"
 #include "keyboardwatch.h"
 #include "log.h"
+#include "pointerwarp.h"
 #include "protocol.h"
 #include "shortcutinhibitor.h"
 
@@ -22,6 +23,9 @@ constexpr quint32 kXkbOffset = 8;
 // typed, so a key held here is let go of on the host soon after the window
 // loses the keys.
 constexpr int kKeyboardPollMs = 100;
+
+// The compositor counts in 256ths of a pixel.
+constexpr double kRestSlack = 0.02;
 
 // When the desktop says the input happened, which the host measures how late
 // input comes by; none for one made up here.
@@ -56,7 +60,11 @@ void RemoteInput::setTarget(QObject *target) {
     auto *typed = qobject_cast<Backend *>(target);
     if (typed == m_backend)
         return;
+    if (m_backend)
+        disconnect(m_backend, &Backend::pointerMoved, this, nullptr);
     m_backend = typed;
+    if (m_backend)
+        connect(m_backend, &Backend::pointerMoved, this, &RemoteInput::pointerMoved);
     emit targetChanged();
 }
 
@@ -74,8 +82,14 @@ void RemoteInput::setActive(bool active) {
         releaseAll();
         m_keyboardPoll.stop();
         m_keyboardWatch.reset();
+        m_pointerWarp.reset();
     }
     m_active = active;
+    // A host that hears from this viewer for the first time learns where the
+    // pointer is, wherever it rests.
+    m_restsAt.reset();
+    if (active && window() && QGuiApplication::platformName().startsWith("wayland"))
+        m_pointerWarp = std::make_unique<PointerWarp>(window());
     // Each session starts with the shortcuts going to the host.
     const bool capturingChanged = active && !m_capturing;
     if (active)
@@ -152,14 +166,19 @@ void RemoteInput::itemChange(ItemChange change, const ItemChangeData &value) {
     if (change == ItemSceneChange) {
         m_inhibitor.reset();
         m_keyboardWatch.reset();
+        m_pointerWarp.reset();
     }
     if (change == ItemActiveFocusHasChanged)
         updateInhibitor();
     QQuickItem::itemChange(change, value);
 }
 
+QRectF RemoteInput::pictureArea() const {
+    return m_contentRect.isValid() && !m_contentRect.isEmpty() ? m_contentRect : boundingRect();
+}
+
 QPointF RemoteInput::remote(const QPointF &local) const {
-    const QRectF area = m_contentRect.isValid() && !m_contentRect.isEmpty() ? m_contentRect : boundingRect();
+    const QRectF area = pictureArea();
     if (area.isEmpty())
         return {0.5, 0.5};
     return {std::clamp((local.x() - area.x()) / area.width(), 0.0, 1.0),
@@ -383,7 +402,28 @@ void RemoteInput::hoverMoveEvent(QHoverEvent *event) {
         event->ignore();
         return;
     }
+    // Qt says this again with every picture that comes, though the pointer
+    // rests, and the host's desktop may have moved its own meanwhile.
+    const QPointF at = event->scenePosition();
+    if (m_restsAt && (at - *m_restsAt).manhattanLength() < kRestSlack)
+        return;
+    m_restsAt = at;
     move(event->position(), true, when(event));
+}
+
+void RemoteInput::pointerMoved(double x, double y, quint32 after) {
+    // Moved or clicked since: the host follows this pointer then.
+    if (!m_active || m_stalled || !m_heldButtons.isEmpty() || after != m_sequence)
+        return;
+    const QRectF area = pictureArea();
+    if (area.isEmpty())
+        return;
+    const QPointF at = mapToScene(area.topLeft() + QPointF(x * area.width(), y * area.height()));
+    // The compositor tells of the jump like of any move; the host knows it.
+    if (m_pointerWarp && m_pointerWarp->warp(at)) {
+        m_position = {x, y};
+        m_restsAt = at;
+    }
 }
 
 void RemoteInput::wheelEvent(QWheelEvent *event) {

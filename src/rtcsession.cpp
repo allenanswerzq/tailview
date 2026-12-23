@@ -76,8 +76,8 @@ Negotiated readAnswer(const QString &sdp) {
 class RtcSession::Handler : public rtc::MediaHandler {
 public:
     explicit Handler(RtcSession *session) : m_session(session) {}
-    void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
-        m_session->incoming(messages, send);
+    void incoming(rtc::message_vector &messages, const rtc::message_callback &) override {
+        m_session->incoming(messages);
     }
 
 private:
@@ -217,11 +217,9 @@ bool RtcSession::acceptAnswer(const QString &sdp, QString *error) {
     return true;
 }
 
-void RtcSession::incoming(rtc::message_vector &messages, const rtc::message_callback &send) {
+void RtcSession::incoming(rtc::message_vector &messages) {
     const int64_t now = nowUs();
     std::lock_guard lock(m_mutex);
-    if (!m_send)
-        m_send = send;
     for (const auto &message : messages) {
         const auto *data = reinterpret_cast<const uint8_t *>(message->data());
         const size_t size = message->size();
@@ -247,11 +245,15 @@ void RtcSession::incoming(rtc::message_vector &messages, const rtc::message_call
 }
 
 void RtcSession::sendRtcp(std::vector<uint8_t> &&packet) {
-    // Called with m_mutex held.
-    if (!m_send)
-        return;
-    const auto *begin = reinterpret_cast<const std::byte *>(packet.data());
-    m_send(rtc::make_message(begin, begin + packet.size(), rtc::Message::Control));
+    // Called with m_mutex held. By the track: what libdatachannel gives a
+    // connection's media handler to send with puts the packet among the data
+    // channels', where the host drops it, and no lost packet ever comes again.
+    try {
+        if (m_video && m_video->isOpen())
+            m_video->send(reinterpret_cast<const std::byte *>(packet.data()), packet.size());
+    } catch (const std::exception &) {
+        // The connection is going; the next one starts over.
+    }
 }
 
 void RtcSession::tick() {
@@ -303,7 +305,6 @@ void RtcSession::close() {
     }
     {
         std::lock_guard lock(m_mutex);
-        m_send = nullptr;
         m_receiver.reset();
     }
     m_input.reset();

@@ -39,6 +39,8 @@ struct InputEvent {
     double x = 0.5;
     double y = 0.5;
     bool hasPosition = true;
+    // Which of the viewer's moves and clicks this is.
+    uint32_t sequence = 0;
     int button = 0;
     float dx = 0;
     float dy = 0;

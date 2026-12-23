@@ -15,11 +15,13 @@
 #include <QTimer>
 
 #include <memory>
+#include <optional>
 
 #include "protocol.h"
 
 class Backend;
 class KeyboardWatch;
+class PointerWarp;
 class ShortcutInhibitor;
 
 class RemoteInput : public QQuickItem {
@@ -66,6 +68,9 @@ public:
     // The window has the keys again, with these evdev codes held down; the
     // host lets go of every other key it thinks is held.
     void keyboardEntered(const QSet<quint32> &held);
+    // The host's desktop moved its pointer to this place on the picture, after
+    // the viewer's move or click numbered after: the pointer here goes along.
+    void pointerMoved(double x, double y, quint32 after);
 
 signals:
     void targetChanged();
@@ -99,6 +104,7 @@ protected:
     void itemChange(ItemChange change, const ItemChangeData &value) override;
 
 private:
+    QRectF pictureArea() const;
     QPointF remote(const QPointF &local) const;
     uint8_t modifiers() const;
     void send(const QByteArray &message, bool hover = false);
@@ -122,6 +128,8 @@ private:
     // The pointer moved while stalled: where it went goes once it is over.
     bool m_moveOwed = false;
     QPointF m_position{0.5, 0.5};
+    // Where in the window the pointer rests, once the host heard of it.
+    std::optional<QPointF> m_restsAt;
     uint32_t m_sequence = 0;
     QSet<QByteArray> m_heldKeys;
     QSet<int> m_heldButtons;
@@ -132,5 +140,6 @@ private:
     QTimer m_settle;
     std::unique_ptr<ShortcutInhibitor> m_inhibitor;
     std::unique_ptr<KeyboardWatch> m_keyboardWatch;
+    std::unique_ptr<PointerWarp> m_pointerWarp;
     QTimer m_keyboardPoll;
 };

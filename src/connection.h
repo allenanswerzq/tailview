@@ -70,6 +70,9 @@ signals:
     void stateChanged();
     void cursorShapeChanged(const QString &name);
     void cursorEmbeddedChanged(bool embedded);
+    // The host's desktop moved its pointer to this place on the picture,
+    // after this viewer's move or click numbered after.
+    void pointerMoved(double x, double y, quint32 after);
     // The session ended on its own, and won't come back by itself.
     void ended(const QString &reason);
     void linkChanged();

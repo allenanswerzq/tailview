@@ -437,6 +437,7 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
             park(session, screen);
         removeSession(session);
     });
+    connect(session, &HostSession::keyPressed, this, &HostServer::keyPressed);
     connect(session, &HostSession::screenWanted, this,
             [this, session](const ScreenSpec &wanted) { resizeScreen(session, wanted); });
     emit sessionsChanged(sessionCount());
@@ -533,4 +534,11 @@ void HostServer::removeSession(HostSession *session) {
     session->disconnect(this);
     session->deleteLater();
     emit sessionsChanged(sessionCount());
+}
+
+bool HostServer::pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens) {
+    bool sure = true;
+    for (HostSession *session : std::as_const(m_sessions))
+        sure = session->pointerSeen(pointer, screens.value(session->display())) && sure;
+    return sure;
 }

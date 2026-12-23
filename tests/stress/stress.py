@@ -121,7 +121,7 @@ class Agent:
 
     def __init__(self, ssh, out):
         subprocess.run(["ssh", ssh, f"mkdir -p {REMOTE_DIR}"], check=True, timeout=30)
-        for name in ("agent.py", "sink.py"):
+        for name in ("agent.py", "sink.py", "show.py"):
             with open(HERE / name, "rb") as source:
                 subprocess.run(["ssh", ssh, f"cat > {REMOTE_DIR}/{name}"], stdin=source, check=True, timeout=30)
         self.ssh = ssh
@@ -223,7 +223,12 @@ class Local:
         return any(m.get("borrowed") for m in self.json("monitors") or [])
 
     def focus(self, address):
-        self.hyprctl("dispatch", "focuswindow", "address:" + address)
+        """Gives a window the keys, in Lua or as Hyprland before it wants it said."""
+        for dispatch in ([f'hl.dsp.focus({{ window = "address:{address}" }})'], ["focuswindow", "address:" + address]):
+            self.hyprctl("dispatch", *dispatch)
+            if self.active() == address:
+                return
+        raise Abort(f"{self.display} didn't give {address} the keys")
 
     def shot(self, geometry, kind="ppm", scale=1):
         x, y, w, h = geometry
@@ -337,6 +342,9 @@ class Stress:
         self.failures = []
         self.checks = collections.Counter()
         self.input_ms = []
+        # Bursts apart: a hundred keys at once take a while however quick
+        # each one is.
+        self.burst_ms = []
         self.video_ms = []
         self.pointer_err = []
         self.stalls = []
@@ -386,6 +394,8 @@ class Stress:
         self.binds = [b for b in self.agent.call("binds") if not b.get("submap")]
         self.kanata = any(k["device"] == "kanata" for k in self.agent.call("keys"))
         self.remappers = self.agent.call("remappers")
+        # Terminals a run that broke off left behind would take the focus from this one's.
+        self.agent.call("cleanup")
         self.wait_unlocked(a.wait_unlock)
         self.decoy_log = self.out / "local-decoy.log"
         before = {c["address"] for c in self.local.clients()}
@@ -539,6 +549,8 @@ class Stress:
                 quiet_since, last = time.time(), now
         self.paused += time.time() - began
         self._last_cursor = None
+        # They may have put the terminals away as well.
+        self.rehome()
         self.agent.call("focus_window", address=self.windows["sink"]["address"])
         time.sleep(0.2)
         self.log("resume", paused_s=round(time.time() - began, 1))
@@ -590,7 +602,7 @@ class Stress:
             if client is None:
                 self.note("harness_window_gone", name=name)
                 self.windows[name] = self.agent.call("launch_sink", name=name, monitor=self.monitor)
-            elif client["monitor"] != self.monitor:
+            elif client["monitor"] != self.monitor or client["workspace"].startswith("special"):
                 self.note("rehome", name=name, was=client["monitor"])
                 self.agent.call("move_window", address=window["address"],
                                 workspace=monitor["workspace_id"] or monitor["workspace"])
@@ -615,7 +627,7 @@ class Stress:
             if at >= 0:
                 arrived = stream.times[at + len(exp["text"]) - 1] - self.agent.offset
                 exp.update(done=True, ms=(arrived - exp["sent"]) * 1000)
-                self.input_ms.append(exp["ms"])
+                (self.burst_ms if exp["why"] == "burst" else self.input_ms).append(exp["ms"])
                 if exp["ms"] > self.args.stall_ms:
                     self.stalls.append({"t": round(exp["sent"] - self.started, 2), "ms": round(exp["ms"]),
                                         "why": exp["why"]})
@@ -869,6 +881,12 @@ class Stress:
     def a_super_tab(self):
         if not self.keys_target():
             return {"skipped": "no target"}
+        # The helper changes the focus from the host's side, ahead of what was
+        # typed here and is still on its way.
+        self.resolve()
+        while self.expectations:
+            time.sleep(0.05)
+            self.resolve()
         # The decoy is the window before the sink, so a dive lands there.
         self.agent.call("focus_window", address=self.windows["decoy"]["address"])
         time.sleep(0.15)
@@ -978,6 +996,7 @@ class Stress:
         self.agent.sync_clock(3)
         geo = self.viewer.geometry()
         before = self.local.picture(geo)
+        there = self.agent.call("thumb", monitor=self.monitor)
         marker = "tv" + "".join(self.rng.choice(LETTERS) for _ in range(8))
         self.input.type(marker, gap=0.008)
         sent = time.time()
@@ -992,7 +1011,11 @@ class Stress:
             time.sleep(0.03)
         if not exp["done"]:
             self.resolve(final=False)
-        result = {"ok": exp["done"] and not exp.get("lost") and video is not None,
+        # A terminal dragged half off the screen shows none of it there either.
+        hidden = video is None and self.agent.call("thumb", monitor=self.monitor) == there
+        if hidden:
+            self.note("typed_out_of_sight")
+        result = {"ok": exp["done"] and not exp.get("lost") and (video is not None or hidden),
                   "input_ms": round(exp["ms"]) if exp.get("ms") is not None else None,
                   "video_ms": round(video) if video is not None else None, "marker": marker}
         if video is not None:
@@ -1255,7 +1278,7 @@ class Stress:
             "minutes": round((time.time() - self.started) / 60, 2),
             "actions": dict(self.counts), "skipped": dict(self.skipped), "notes": dict(self.notes),
             "checks": dict(self.checks), "failures": self.failures, "errors": self.errors,
-            "input_latency_ms": percentiles(self.input_ms), "video_latency_ms": percentiles(self.video_ms),
+            "input_latency_ms": percentiles(self.input_ms), "burst_ms": percentiles(self.burst_ms), "video_latency_ms": percentiles(self.video_ms),
             "pointer_error_pct": percentiles(self.pointer_err), "stalls": self.stalls, "lost": self.lost,
             "reconnects": self.reconnects, "paused_for_people_s": round(self.paused, 1),
             "remapper_restarts": self.remapper_restarts,
@@ -1267,9 +1290,10 @@ class Stress:
             f"{len(self.errors)} errors, {self.reconnects} reconnects, "
             f"{self.paused:.0f} s paused while someone else used the host",
             f"checks: {self.checks.get('passed', 0)} passed, {self.checks.get('failed', 0)} failed",
-            f"typed text: {len(self.input_ms)} arrived, {len(self.lost)} lost, {len(self.stalls)} slower than "
+            f"typed text: {len(self.input_ms) + len(self.burst_ms)} arrived, {len(self.lost)} lost, {len(self.stalls)} slower than "
             f"{self.args.stall_ms} ms",
             f"key to host terminal ms: {s['input_latency_ms']}",
+            f"bursts of up to 200 letters at once, to the last one, ms: {s['burst_ms']}",
             f"key to picture change ms: {s['video_latency_ms']}",
             f"pointer error %: {s['pointer_error_pct']}",
             f"key remappers on the host: {len(self.remapper_restarts)} died or restarted",

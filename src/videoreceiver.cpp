@@ -82,9 +82,11 @@ void VideoReceiver::receive(const rtp::Packet &packet, int64_t nowUs) {
         m_haveTransit = true;
     }
     if (auto missing = m_missing.find(extended); missing != m_missing.end()) {
-        m_missing.erase(missing);
-        if (retransmission)
+        // Asked for again and here, on the packet's own stream or the
+        // retransmissions'.
+        if (retransmission || missing->second.nacks > 0)
             m_stats.recovered++;
+        m_missing.erase(missing);
     }
     if (extended > m_highest) {
         for (int64_t s = m_highest + 1; s < extended; ++s)

@@ -13,6 +13,8 @@
 #include <QList>
 #include <QMap>
 #include <QObject>
+#include <QPointF>
+#include <QRectF>
 #include <QStringList>
 #include <QTcpServer>
 
@@ -104,9 +106,14 @@ public:
     quint16 port() const;
     QString name() const { return m_options.name; }
     int sessionCount() const { return int(m_sessions.size()); }
+    // Where the desktop has its pointer, and each of its screens. False when
+    // it is too early to say whether a viewer has to hear of it.
+    bool pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens);
     bool canMakeScreens() const { return m_hooks.makeScreen && m_hooks.resizeScreen && m_hooks.removeScreen; }
 
 signals:
+    // A viewer pressed a key.
+    void keyPressed();
     void sessionsChanged(int count);
     // A line for the log: a session starting or ending, a viewer turned away.
     void note(const QString &line);

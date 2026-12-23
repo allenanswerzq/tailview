@@ -34,6 +34,13 @@ double readPosition(const QByteArray &in, int offset) {
     return qFromLittleEndian<uint16_t>(reinterpret_cast<const uchar *>(in.constData() + offset)) / 65535.0;
 }
 
+// Nothing for a message that ends before it.
+uint32_t readU32(const QByteArray &in, int offset) {
+    if (in.size() < offset + 4)
+        return 0;
+    return qFromLittleEndian<uint32_t>(reinterpret_cast<const uchar *>(in.constData() + offset));
+}
+
 float readF32(const QByteArray &in, int offset) {
     const uint32_t bits = qFromLittleEndian<uint32_t>(reinterpret_cast<const uchar *>(in.constData() + offset));
     float value;
@@ -156,6 +163,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.type = InputEvent::Type::Move;
         event.x = readPosition(message, 2);
         event.y = readPosition(message, 4);
+        event.sequence = readU32(message, 6);
         event.time = readTime(message, 10);
         return event;
     case 0x02:
@@ -166,6 +174,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.button = uint8_t(message[2]);
         event.x = readPosition(message, 3);
         event.y = readPosition(message, 5);
+        event.sequence = readU32(message, 7);
         event.time = readTime(message, 11);
         return event;
     case 0x04: {

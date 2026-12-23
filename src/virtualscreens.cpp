@@ -311,6 +311,23 @@ QByteArray VirtualScreens::rule(const QString &output, const ScreenSpec &spec) c
 }
 
 void VirtualScreens::create(const ScreenSpec &spec, Made done) {
+    m_wanted.append({spec, std::move(done)});
+    makeNext();
+}
+
+void VirtualScreens::makeNext() {
+    if (m_making || m_removing > 0 || m_wanted.isEmpty())
+        return;
+    m_making = true;
+    const Wanted wanted = m_wanted.takeFirst();
+    make(wanted.spec, [this, done = wanted.done](const QString &output, const QString &error) {
+        m_making = false;
+        done(output, error);
+        makeNext();
+    });
+}
+
+void VirtualScreens::make(const ScreenSpec &spec, Made done) {
     m_hyprland->request("j/monitors all", [this, spec, done](bool ok, const QByteArray &reply) {
         if (!ok) {
             done({}, why(ok, reply));
@@ -349,7 +366,7 @@ void VirtualScreens::create(const ScreenSpec &spec, Made done) {
         for (int n = 1; output.isEmpty() || taken.contains(output); ++n)
             output = kPrefix + QString::number(n);
 
-        const auto make = [this, output, spec, own, done](const QList<Front> &fronts) {
+        const auto makeIt = [this, output, spec, own, done](const QList<Front> &fronts) {
             // The rule first, so the screen starts at its size.
             m_hyprland->request(rule(output, spec), [this, output, spec, own, fronts, done](bool ok,
                                                                                            const QByteArray &reply) {
@@ -376,15 +393,15 @@ void VirtualScreens::create(const ScreenSpec &spec, Made done) {
             });
         };
         if (before.isEmpty()) {
-            make({});
+            makeIt({});
             return;
         }
-        m_hyprland->request("j/clients", [before, make](bool ok, const QByteArray &reply) {
+        m_hyprland->request("j/clients", [before, makeIt](bool ok, const QByteArray &reply) {
             const QJsonArray clients = ok ? QJsonDocument::fromJson(reply).array() : QJsonArray();
             QList<Front> fronts;
             for (const QJsonObject &monitor : before)
                 fronts.append({monitor.value("name").toString(), lastWindow(clients, monitor)});
-            make(fronts);
+            makeIt(fronts);
         });
     });
 }
@@ -524,6 +541,7 @@ void VirtualScreens::remove(const QString &output) {
         const QList<std::function<void()>> waiting = std::exchange(m_whenRemoved, {});
         for (const auto &then : waiting)
             then();
+        makeNext();
     };
     if (output != m_mirrored) {
         m_hyprland->request("output remove " + output.toUtf8(), [done](bool, const QByteArray &) { finish(done); });
@@ -546,6 +564,9 @@ void VirtualScreens::remove(const QString &output) {
 }
 
 void VirtualScreens::removeAll(std::function<void()> done) {
+    // Those not begun yet aren't made at all.
+    for (const Wanted &wanted : std::exchange(m_wanted, {}))
+        wanted.done({}, QStringLiteral("The host is stopping."));
     for (const QString &output : outputs())
         remove(output);
     if (m_removing == 0)

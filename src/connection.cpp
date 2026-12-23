@@ -311,6 +311,9 @@ void Connection::hostMessage(const QByteArray &data, bool text) {
         emit cursorShapeChanged(message.value("cursor").toString());
     else if (type == "cursor-embedded")
         emit cursorEmbeddedChanged(message.value("embedded").toBool());
+    else if (type == "pointer")
+        emit pointerMoved(message.value("x").toDouble(), message.value("y").toDouble(),
+                          quint32(message.value("after").toInteger()));
     else if (type == "ended")
         finish(message.value("reason").toString());
     else if (type == "screen") {

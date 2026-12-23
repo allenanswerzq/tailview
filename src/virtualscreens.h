@@ -46,7 +46,9 @@ public:
     void start(std::function<void(const QString &error)> done);
 
     using Made = std::function<void(const QString &output, const QString &error)>;
-    // The output's name, once Hyprland has made it and set its mode, or why not.
+    // The output's name, once Hyprland has made it and set its mode, or why
+    // not. One at a time, and none while another goes: which name is free, and
+    // what this computer's monitors mirror, is known only once that is done.
     void create(const ScreenSpec &spec, Made done);
     void resize(const QString &output, const ScreenSpec &spec, std::function<void(const QString &error)> done);
     void remove(const QString &output);
@@ -67,6 +69,13 @@ private:
         QString window;
     };
 
+    struct Wanted {
+        ScreenSpec spec;
+        Made done;
+    };
+
+    void makeNext();
+    void make(const ScreenSpec &spec, Made done);
     QByteArray rule(const QString &output, const ScreenSpec &spec) const;
     // Has monitors, as monitors -j had them, mirror output.
     void mirror(const QString &output, const QList<QJsonObject> &monitors);
@@ -95,6 +104,9 @@ private:
     // Hyprland 0.57 and later take Lua (eval); those before, keywords.
     bool m_lua = true;
     QList<Screen> m_screens;
+    // The screens to make next, and whether one is being made.
+    QList<Wanted> m_wanted;
+    bool m_making = false;
     // How many screens are going, and what waits for them to.
     int m_removing = 0;
     QList<std::function<void()>> m_whenRemoved;

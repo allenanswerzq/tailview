@@ -83,8 +83,7 @@ private:
     class Handler;
     friend class Handler;
 
-    void incoming(std::vector<std::shared_ptr<rtc::Message>> &messages,
-                  const std::function<void(std::shared_ptr<rtc::Message>)> &send);
+    void incoming(std::vector<std::shared_ptr<rtc::Message>> &messages);
     void sendRtcp(std::vector<uint8_t> &&packet);
     void tick();
     // Runs on the GUI thread unless the session closed meanwhile.
@@ -100,7 +99,6 @@ private:
     Negotiated m_negotiated;
     std::unique_ptr<VideoReceiver> m_receiver;
     TransportFeedback m_feedback;
-    std::function<void(std::shared_ptr<rtc::Message>)> m_send;
     uint32_t m_localSsrc = 0;
     int m_roundTripMs = -1;
 

@@ -3,32 +3,56 @@
 #include <algorithm>
 #include <chrono>
 
-bool InputPacing::isPress(const protocol::InputEvent &event) {
+namespace {
+
+// The desktop has one pointer for every viewer: whose messages moved it last.
+const PacedInput *lastToPoint = nullptr;
+
+bool isKey(const protocol::InputEvent &event) {
     using Type = protocol::InputEvent::Type;
-    return event.type == Type::KeyDown || event.type == Type::KeyUp || event.type == Type::ButtonDown
-           || event.type == Type::ButtonUp;
+    return event.type == Type::KeyDown || event.type == Type::KeyUp;
+}
+
+bool isPress(const protocol::InputEvent &event) {
+    using Type = protocol::InputEvent::Type;
+    return isKey(event) || event.type == Type::ButtonDown || event.type == Type::ButtonUp;
+}
+
+} // namespace
+
+int64_t InputPacing::after(const Last &last, const protocol::InputEvent &event, int64_t atUs) const {
+    if (isPress(event) && last.pressUs) {
+        int64_t gapUs = m_limits.minGapUs;
+        if (event.time && last.pressTime) {
+            const int32_t apartMs = int32_t(*event.time - *last.pressTime);
+            gapUs = std::max(gapUs, std::min(int64_t(apartMs) * 1000, m_limits.keptGapUs));
+        }
+        atUs = std::max(atUs, *last.pressUs + gapUs);
+    }
+    if (!isKey(event) && last.keyUs)
+        atUs = std::max(atUs, *last.keyUs + m_limits.keyLeadUs);
+    return atUs;
+}
+
+void InputPacing::went(Last &last, const protocol::InputEvent &event, int64_t atUs) {
+    if (isPress(event)) {
+        last.pressUs = atUs;
+        last.pressTime = event.time;
+    }
+    if (isKey(event))
+        last.keyUs = atUs;
 }
 
 int64_t InputPacing::schedule(const protocol::InputEvent &event, int64_t arrivalUs) {
-    int64_t at = arrivalUs;
-    if (m_started)
-        at = std::max(at, m_lastUs);
-    if (isPress(event)) {
-        if (m_pressed)
-            at = std::max(at, m_lastPressUs + m_limits.minGapUs);
-        m_pressed = true;
-        m_lastPressUs = at;
-    }
-    m_started = true;
+    const int64_t at = after(m_last, event, m_lastUs ? std::max(arrivalUs, *m_lastUs) : arrivalUs);
+    went(m_last, event, at);
     m_lastUs = at;
     return at;
 }
 
 void InputPacing::reset() {
-    m_started = false;
-    m_lastUs = 0;
-    m_pressed = false;
-    m_lastPressUs = 0;
+    m_lastUs.reset();
+    m_last = {};
 }
 
 PacedInput::PacedInput(std::unique_ptr<InputSink> input, QObject *parent)
@@ -38,7 +62,10 @@ PacedInput::PacedInput(std::unique_ptr<InputSink> input, QObject *parent)
     connect(&m_timer, &QTimer::timeout, this, &PacedInput::deliver);
 }
 
-PacedInput::~PacedInput() = default;
+PacedInput::~PacedInput() {
+    if (lastToPoint == this)
+        lastToPoint = nullptr;
+}
 
 int64_t PacedInput::nowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -95,23 +122,58 @@ void PacedInput::deliver() {
 }
 
 int64_t PacedInput::due(const protocol::InputEvent &event, int64_t atUs) const {
-    if (!InputPacing::isPress(event) || m_lastPressUs < 0)
-        return atUs;
-    return std::max(atUs, m_lastPressUs + m_pacing.limits().minGapUs);
+    return m_pacing.after(m_last, event, atUs);
 }
 
-void PacedInput::handOn(const protocol::InputEvent &event, int64_t nowUs) {
-    if (InputPacing::isPress(event))
-        m_lastPressUs = nowUs;
+void PacedInput::handOn(protocol::InputEvent event, int64_t nowUs) {
+    using Type = protocol::InputEvent::Type;
+    InputPacing::went(m_last, event, nowUs);
+    if (!isKey(event) && event.hasPosition) {
+        const uint32_t sequence = event.type == Type::Wheel ? (m_pointer ? m_pointer->sequence : 0) : event.sequence;
+        if (m_pointer && event.x == m_pointer->x && event.y == m_pointer->y) {
+            // It rests there, whoever moved the desktop's since.
+            m_pointer->sequence = sequence;
+            if (event.type == Type::Move)
+                return;
+            // A click goes where the desktop has its pointer now, which is
+            // where the viewer sees it, unless that is off the viewer's
+            // screen or where another viewer put it.
+            event.hasPosition = lastToPoint != this;
+            if (event.hasPosition)
+                m_pointer->atUs = nowUs;
+            lastToPoint = this;
+        } else {
+            m_pointer = Pointer{event.x, event.y, sequence, nowUs};
+            lastToPoint = this;
+        }
+    }
     if (m_input)
         m_input->handle(event);
+}
+
+std::optional<PacedInput::Pointer> PacedInput::pointer() const {
+    return lastToPoint == this ? m_pointer : std::nullopt;
+}
+
+void PacedInput::placePointer() {
+    if (!pointer() || !m_input)
+        return;
+    protocol::InputEvent move;
+    move.x = m_pointer->x;
+    move.y = m_pointer->y;
+    m_input->handle(move);
+}
+
+void PacedInput::pointerWentAway() {
+    if (lastToPoint == this)
+        lastToPoint = nullptr;
 }
 
 void PacedInput::releaseAll() {
     m_timer.stop();
     m_queue.clear();
     m_pacing.reset();
-    m_lastPressUs = -1;
+    m_last = {};
     if (m_input)
         m_input->releaseAll();
 }

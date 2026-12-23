@@ -4,12 +4,13 @@ viewer notices and gets over it.
 
 Runs "tailview probe" against the host, finds the UDP port the host's side
 of that one session uses, and has tc netem on the host slow down or drop
-what the host sends from that port only, in phases: fine, slow, blackouts
-of 3 and 4 seconds, a long blackout. Nothing else on the host's network is
+what the host sends from that port only, in phases: fine, lossy as Wi-Fi is,
+slow, blackouts of 3 and 4 seconds, a long blackout. Nothing else on the host's network is
 touched, and the host's network is put back as it was when this ends,
 however it ends. Then it lays what was done beside what the viewer noticed,
 and checks:
 
+- lossy: lost packets came again, so the viewer had nothing to say
 - slow: the viewer said the link was slow
 - the short blackouts: the viewer said it stalled, and got over it without
   starting over or calling the link slow after
@@ -36,6 +37,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # What each phase does to what the host sends, and for how long.
 PHASES = [
     ("fine", "delay 0ms loss 0%", 6),
+    ("lossy", "loss 4%", 12),
+    ("fine", "delay 0ms loss 0%", 4),
     ("slow", "delay 300ms", 10),
     ("fine", "delay 0ms loss 0%", 6),
     ("short blackout", "loss 100%", 3),
@@ -148,6 +151,9 @@ def main():
         return [s for s, k, w in events if k == kind and w == what and begin <= s <= end]
 
     checks = []
+    begin, end = window("lossy")
+    troubles = [what for s, kind, what in events if kind == "link" and what != "fine" and begin <= s <= end + 1]
+    checks.append(("the lossy stretch went by unseen", not troubles))
     begin, end = window("slow")
     checks.append(("the viewer said the link was slow while it was", bool(seen("link", "slow", begin, end + 1))))
     for name in ("short blackout", "4 s blackout"):

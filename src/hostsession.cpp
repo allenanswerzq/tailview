@@ -5,7 +5,9 @@
 #include <QJsonObject>
 #include <QRandomGenerator>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include <rtc/rtc.hpp>
 
@@ -25,6 +27,11 @@ constexpr int kConnectLimitMs = 20000;
 constexpr int kLateBeatMs = 250;
 // The viewer pings every second; a gap this long is worth a line.
 constexpr int kPingGapMs = 2500;
+// The desktop's pointer is where the viewer put it until this long after the
+// viewer's last move, which takes a moment to get there.
+constexpr int64_t kPointerRestUs = 100000;
+// Two places on the screen this close are one, in pixels of its layout.
+constexpr double kPointerSlack = 2;
 
 QString compact(const QJsonObject &object) {
     return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
@@ -185,8 +192,11 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
                         // When it came, before the main loop gets to it.
                         const int64_t arrived = PacedInput::nowUs();
                         later([self, event = *event, arrived] {
-                            if (self->m_input && !self->m_ended)
-                                self->m_input->handle(event, arrived);
+                            if (!self->m_input || self->m_ended)
+                                return;
+                            self->m_input->handle(event, arrived);
+                            if (event.type == protocol::InputEvent::Type::KeyDown)
+                                emit self->keyPressed();
                         });
                     }
                 }
@@ -348,6 +358,41 @@ void HostSession::screenApplied(const ScreenSpec &spec, const QString &error) {
     sendText(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
 }
 
+bool HostSession::pointerSeen(const QPointF &pointer, const QRectF &screen) {
+    if (!m_input || m_ended || screen.isEmpty())
+        return true;
+    const bool moved = !m_area.isEmpty() && screen != m_area;
+    m_area = screen;
+    const auto viewers = m_input->pointer();
+    if (!viewers)
+        return true;
+    if (moved) {
+        // The screen went elsewhere on the layout, from under the pointer.
+        m_input->placePointer();
+        return true;
+    }
+    if (PacedInput::nowUs() - viewers->atUs < kPointerRestUs)
+        return false;
+    const bool inside = pointer.x() >= screen.left() && pointer.x() < screen.right() && pointer.y() >= screen.top()
+                        && pointer.y() < screen.bottom();
+    if (!inside) {
+        m_input->pointerWentAway();
+        return true;
+    }
+    const auto apart = [&screen](const QPointF &a, const QPointF &b) {
+        return std::max(std::abs(a.x() - b.x()) * screen.width(), std::abs(a.y() - b.y()) * screen.height());
+    };
+    const QPointF at((pointer.x() - screen.left()) / screen.width(), (pointer.y() - screen.top()) / screen.height());
+    const QPointF own(viewers->x, viewers->y);
+    if (apart(at, own) < kPointerSlack || (m_told && m_told->second == own && apart(at, m_told->first) < kPointerSlack))
+        return true;
+    m_told = {at, own};
+    ++m_pointerTold;
+    sendText(compact(QJsonObject{
+        {"type", "pointer"}, {"x", at.x()}, {"y", at.y()}, {"after", qint64(viewers->sequence)}}));
+    return true;
+}
+
 void HostSession::sendText(const QString &text) {
     try {
         if (m_inputChannel && m_inputChannel->isOpen())
@@ -502,6 +547,8 @@ void HostSession::summarize() {
                                  : QString())
                         .arg(input.writeFailures);
     }
+    if (m_pointerTold > 0)
+        line += QStringLiteral("; the desktop moved the pointer %1 times").arg(m_pointerTold);
     say(line);
     m_lastSummaryMs = now;
     m_summaryFrames = frames;
@@ -509,4 +556,5 @@ void HostSession::summarize() {
     m_summaryBytes = bytes;
     m_keyframeAsks = 0;
     m_pings = 0;
+    m_pointerTold = 0;
 }

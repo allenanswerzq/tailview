@@ -95,6 +95,8 @@ signals:
     void statsChanged();
     void cursorChanged();
     void linkChanged();
+    // The host's desktop moved its pointer, as Connection::pointerMoved says.
+    void pointerMoved(double x, double y, quint32 after);
 
 private:
     struct Current {

@@ -8,6 +8,8 @@
 #include <QElapsedTimer>
 #include <QHostAddress>
 #include <QObject>
+#include <QPointF>
+#include <QRectF>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -73,6 +76,10 @@ public:
     // Tells the viewer its screen has the size it asked for (screenWanted),
     // or why not.
     void screenApplied(const ScreenSpec &spec, const QString &error);
+    // Where the desktop has its pointer, and this viewer's screen: tells the
+    // viewer when the desktop moved it, so the viewer's own pointer goes
+    // along. False when the viewer moved it too lately to say.
+    bool pointerSeen(const QPointF &pointer, const QRectF &screen);
     // Where the beats learn whether the session is locked and the screen asleep.
     void setDesktopState(std::function<DesktopState(const QString &display)> state) {
         m_desktopState = std::move(state);
@@ -84,6 +91,8 @@ signals:
     void ended(const QString &why);
     // The viewer's window changed: it wants its screen this size.
     void screenWanted(const ScreenSpec &spec);
+    // The viewer pressed a key, which may move the desktop's pointer.
+    void keyPressed();
 
 private:
     // Pictures sent, counted on the source's thread.
@@ -129,6 +138,12 @@ private:
     qint64 m_beatSeq = 0;
     qint64 m_lastBeatMs = -1;
     qint64 m_lastPingMs = -1;
+    // This viewer's screen on the desktop's layout, as it was last seen.
+    QRectF m_area;
+    // Where the viewer was last told the desktop's pointer is, and where its
+    // own was then.
+    std::optional<std::pair<QPointF, QPointF>> m_told;
+    int m_pointerTold = 0;
     int m_pings = 0;
     int m_keyframeAsks = 0;
     bool m_resizing = false;

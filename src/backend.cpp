@@ -85,6 +85,7 @@ Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject 
         m_cursorName = name;
         emit cursorChanged();
     });
+    connect(m_connection, &Connection::pointerMoved, this, &Backend::pointerMoved);
     connect(m_connection, &Connection::cursorEmbeddedChanged, this, [this](bool embedded) {
         m_cursorEmbedded = embedded;
         emit cursorChanged();

@@ -33,6 +33,7 @@
 #include "hyprland.h"
 #include "inputpacer.h"
 #include "linkwatch.h"
+#include "pointerwatch.h"
 #include "protocol.h"
 #include "remoteinput.h"
 #include "rtcsession.h"
@@ -525,22 +526,35 @@ private slots:
         };
         const int64_t at = 1000000000;
         {
-            // Typed 50 and 70 ms apart, they all came at once after a stall:
-            // a millisecond apart, whenever they were typed.
+            // Typed 50, 12 and 70 ms apart, they all came at once after a
+            // stall: as they were typed, and 20 ms apart at most.
             InputPacing pacing;
             QCOMPARE(pacing.schedule(event(Type::KeyDown, 1000u), at), at);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1050u), at), at + 1000);
-            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1120u), at), at + 2000);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1050u), at), at + 20000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1062u), at), at + 32000);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1132u), at), at + 52000);
             // One that comes later goes as it comes.
             QCOMPARE(pacing.schedule(event(Type::KeyUp, 1130u), at + 500000), at + 500000);
         }
         {
             // Without times the same; moves add nothing, and keep their place.
             InputPacing pacing;
-            QCOMPARE(pacing.schedule(event(Type::KeyDown), at), at);
             QCOMPARE(pacing.schedule(event(Type::Move), at), at);
-            QCOMPARE(pacing.schedule(event(Type::KeyUp), at), at + 1000);
-            QCOMPARE(pacing.schedule(event(Type::Move), at), at + 1000);
+            QCOMPARE(pacing.schedule(event(Type::ButtonDown), at), at);
+            QCOMPARE(pacing.schedule(event(Type::Move), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown), at), at + 1000);
+        }
+        {
+            // The pointer waits for the key before it to get through a
+            // remapper, and a key behind the pointer for nothing more.
+            for (const Type type : {Type::Move, Type::ButtonDown, Type::ButtonUp, Type::Wheel}) {
+                InputPacing pacing;
+                QCOMPARE(pacing.schedule(event(Type::KeyDown), at), at);
+                QCOMPARE(pacing.schedule(event(type), at), at + 5000);
+                QCOMPARE(pacing.schedule(event(Type::Move), at), at + 5000);
+                QVERIFY(pacing.schedule(event(Type::KeyUp), at) <= at + 6000);
+                QCOMPARE(pacing.schedule(event(type), at + 20000), at + 20000);
+            }
         }
         {
             // A key moved a millisecond on moves nothing that comes after it
@@ -589,6 +603,49 @@ private slots:
         QCOMPARE(timed->releases, 1);
         QTest::qWait(30);
         QCOMPARE(timed->events.size(), 21);
+
+        // Alt+drag all at once: the button goes down a while after Alt did,
+        // and Alt comes up after the button.
+        const QList<Type> drag = {Type::KeyDown, Type::ButtonDown, Type::Move, Type::ButtonUp, Type::KeyUp};
+        const int64_t together = PacedInput::nowUs();
+        for (int i = 0; i < drag.size(); ++i) {
+            protocol::InputEvent made = event(drag[i]);
+            made.x = 0.1 * i;
+            paced.handle(made, together);
+        }
+        QTRY_COMPARE(timed->events.size(), 21 + drag.size());
+        for (int i = 0; i < drag.size(); ++i)
+            QVERIFY(timed->events[21 + i].type == drag[i]);
+        QVERIFY(timed->at[22] - timed->at[21] >= 5000 - slack);
+    }
+
+    void aLateKeyIsCaughtUpWith() {
+        // Someone types a key every 60 ms, held for 35, and never stops. The
+        // network stalls for 300 ms once: what was typed meanwhile comes at
+        // the end of it, no key later than the stall made it, and a second
+        // on every key goes as it comes again.
+        using Type = protocol::InputEvent::Type;
+        InputPacing pacing;
+        const int64_t base = 1000000000;
+        const int64_t stallFrom = base + 2000000, stallTo = stallFrom + 300000;
+        int64_t before = 0;
+        for (uint32_t ms = 0; ms < 10000; ms += 60) {
+            for (const Type type : {Type::KeyDown, Type::KeyUp}) {
+                protocol::InputEvent key;
+                key.type = type;
+                key.code = "KeyA";
+                key.time = ms + (type == Type::KeyUp ? 35 : 0);
+                const int64_t pressed = base + int64_t(*key.time) * 1000;
+                const int64_t arrival = pressed >= stallFrom && pressed < stallTo ? stallTo : pressed;
+                const int64_t at = pacing.schedule(key, arrival);
+                QVERIFY2(at - pressed <= 300000, qPrintable(QString::number(at - pressed)));
+                if (arrival == stallTo && before >= stallTo)
+                    QVERIFY(at - before >= 20000);
+                if (pressed > stallTo + 1000000)
+                    QCOMPARE(at, arrival);
+                before = at;
+            }
+        }
     }
 
     void inputThatComesOnTimeGoesOnTime() {
@@ -636,6 +693,110 @@ private slots:
         }
         QVERIFY(sent > 2000);
         QVERIFY2(worstUs <= 6000, qPrintable(QStringLiteral("held %1 ms").arg(worstUs / 1000.0)));
+    }
+
+    void aPointerAtRestLeavesTheDesktopsAlone() {
+        // The desktop took its pointer to another window with the keys. A
+        // viewer that says again where its own rests must not fetch it back.
+        using Type = protocol::InputEvent::Type;
+        const auto at = [](Type type, double x, double y, uint32_t sequence = 0) {
+            protocol::InputEvent made;
+            made.type = type;
+            made.x = x;
+            made.y = y;
+            made.sequence = sequence;
+            return made;
+        };
+        auto timed = std::make_shared<Timed>();
+        PacedInput paced(std::make_unique<TimedInput>(timed));
+        const auto send = [&](const protocol::InputEvent &event) {
+            timed->events.clear();
+            // The keys and buttons before are a while ago.
+            QTest::qWait(3);
+            paced.handle(event, PacedInput::nowUs());
+        };
+        QVERIFY(!paced.pointer());
+        send(at(Type::Move, 0.25, 0.5, 1));
+        QCOMPARE(timed->events.size(), 1);
+        send(at(Type::Move, 0.25, 0.5, 2));
+        QCOMPARE(timed->events.size(), 0);
+        QVERIFY(paced.pointer() && paced.pointer()->sequence == 2);
+
+        // A click or a scroll there goes to where the desktop's pointer is.
+        for (const Type type : {Type::ButtonDown, Type::ButtonUp, Type::Wheel}) {
+            send(at(type, 0.25, 0.5, 3));
+            QCOMPARE(timed->events.size(), 1);
+            QVERIFY(timed->events[0].type == type && !timed->events[0].hasPosition);
+        }
+        QCOMPARE(paced.pointer()->sequence, 3u);
+        // One somewhere else goes there, and the next move from there counts.
+        send(at(Type::ButtonDown, 0.75, 0.5, 4));
+        QVERIFY(timed->events.size() == 1 && timed->events[0].hasPosition);
+        send(at(Type::Move, 0.25, 0.5, 5));
+        QCOMPARE(timed->events.size(), 1);
+
+        // Another viewer moved it since. This one's still rests, which says
+        // nothing, but a click means the place it is at.
+        PacedInput other(std::make_unique<TimedInput>(std::make_shared<Timed>()));
+        other.handle(at(Type::Move, 0.5, 0.5, 1), PacedInput::nowUs());
+        QVERIFY(!paced.pointer());
+        send(at(Type::Move, 0.25, 0.5, 6));
+        QCOMPARE(timed->events.size(), 0);
+        send(at(Type::ButtonDown, 0.25, 0.5, 7));
+        QVERIFY(timed->events.size() == 1 && timed->events[0].hasPosition);
+        QVERIFY(paced.pointer() && !other.pointer());
+        send(at(Type::ButtonUp, 0.25, 0.5, 8));
+        QVERIFY(timed->events.size() == 1 && !timed->events[0].hasPosition);
+        // The same once the desktop took it off this viewer's screen.
+        paced.pointerWentAway();
+        QVERIFY(!paced.pointer());
+        send(at(Type::Move, 0.25, 0.5, 9));
+        QCOMPARE(timed->events.size(), 0);
+        send(at(Type::Wheel, 0.25, 0.5));
+        QVERIFY(timed->events.size() == 1 && timed->events[0].hasPosition);
+
+        // The screen moved from under it: it goes back on the same spot.
+        timed->events.clear();
+        paced.placePointer();
+        QVERIFY(timed->events.size() == 1 && timed->events[0].type == Type::Move && timed->events[0].x == 0.25);
+    }
+
+    void thePointersPlaceIsAskedForWhenItMayHaveMoved() {
+        QTemporaryDir dir;
+        FakeHyprland fake(dir.path());
+        QVERIFY(fake.isListening());
+        fake.answer = [](const QByteArray &request) -> QByteArray {
+            return request.contains("cursorpos") ? QByteArray("{\"x\": 1700, \"y\": 40}")
+                                                 : monitorsJson({"eDP-1", "TAILVIEW-1"});
+        };
+        Hyprland hyprland(dir.path());
+        PointerWatch watch(&hyprland);
+        QPointF pointer;
+        QHash<QString, QRectF> screens;
+        int looks = 0;
+        connect(&watch, &PointerWatch::seen, this, [&](const QPointF &at, const QHash<QString, QRectF> &all) {
+            pointer = at;
+            screens = all;
+            ++looks;
+        });
+        watch.start();
+        QTRY_COMPARE(fake.listeners(), 1);
+        QCOMPARE(looks, 0);
+
+        // The keys went to another window; what doesn't matter asks nothing.
+        fake.tell("windowtitle>>1");
+        fake.tell("activewindowv2>>55d0");
+        QTRY_COMPARE(looks, 1);
+        QCOMPARE(pointer, QPointF(1700, 40));
+        QCOMPARE(screens.value("eDP-1"), QRectF(0, 0, 1600, 1000));
+        QCOMPARE(screens.value("TAILVIEW-1"), QRectF(1600, 0, 1280, 800));
+        fake.tell("windowtitle>>2");
+        QTest::qWait(100);
+        QCOMPARE(looks, 1);
+
+        // A key may have moved it without a word.
+        watch.keyPressed();
+        QTRY_COMPARE(looks, 2);
     }
 
     void theLinkSaysWhatIsWrong() {
@@ -1037,10 +1198,47 @@ private slots:
         QVERIFY(received->events[1].type == Type::KeyUp);
         QVERIFY(received->events[2].type == Type::Move && qAbs(received->events[2].x - 0.25) < 0.001);
 
+        // The desktop moves its pointer to the middle of the screen, which is
+        // left of the layout's own middle: the viewer hears of it once, but
+        // not so soon after a move of its own that it may still be on its way.
+        QSignalSpy moved(&connection, &Connection::pointerMoved);
+        const QHash<QString, QRectF> screens{{"TEST-1", QRectF(-320, 0, 320, 240)}};
+        QTRY_VERIFY(server.pointerSeen({-240, 180}, screens));
+        QTRY_VERIFY(server.pointerSeen({-160, 120}, screens));
+        QVERIFY(server.pointerSeen({-160, 120}, screens));
+        QTRY_COMPARE(moved.count(), 1);
+        QCOMPARE(moved.value(0).value(0).toDouble(), 0.5);
+        QCOMPARE(moved.value(0).value(1).toDouble(), 0.5);
+        QCOMPARE(moved.value(0).value(2).toUInt(), 1u);
+        connection.sendHover(protocol::pointerMove(0.75, 0.75, 0, 2));
+        QTRY_COMPARE(received->events.size(), 4);
+        QVERIFY(!server.pointerSeen({-160, 120}, screens));
+
         // Saying goodbye ends the session on the host at once.
         connection.stop();
         QTRY_COMPARE(server.sessionCount(), 0);
         QVERIFY(received->releases >= 1);
+    }
+
+    void whatTheVideoAsksForReachesTheHost() {
+        // The requests for lost packets and for a fresh picture go back beside
+        // the video: when they get lost on the way, so does every picture
+        // after the first lost packet.
+        HostServer server(loopback(true), testHooks(std::make_shared<Received>()));
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        Connection::Options options;
+        options.display = "TEST-1";
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        // The host's encoder makes no keyframe but the first unasked.
+        QTest::qWait(300);
+        QCOMPARE(connection.session()->stats().video.keyframes, 1u);
+        connection.session()->requestKeyframe();
+        QTRY_COMPARE(connection.session()->stats().video.keyframes, 2u);
+        connection.stop();
     }
 
     void theHostsBeatsReachTheViewer() {
@@ -1104,6 +1302,59 @@ private slots:
         QCOMPARE(ScreenSpec::fromJson(big.toJson()), big);
         QVERIFY(!ScreenSpec::fromJson({{"width", 800}}).isValid());
         QVERIFY(!ScreenSpec::fromJson({{"width", 800}, {"height", 600}, {"scale", -1}}).isValid());
+    }
+
+    void screensWantedAtOnceAreMadeInTurn() {
+        // Two viewers come back in the same moment, as after the host starts
+        // again: each gets a screen of its own, at its own size.
+        QTemporaryDir hypr, drm;
+        FakeHyprland fake(hypr.path());
+        QVERIFY(fake.isListening());
+        QStringList outputs{"FALLBACK"};
+        QHash<QString, QByteArray> rules;
+        QHash<QString, QByteArray> madeWith;
+        fake.answer = [&](const QByteArray &request) -> QByteArray {
+            if (request.startsWith("j/monitors"))
+                return monitorsJson(outputs);
+            if (request == "j/clients")
+                return "[]";
+            if (request.startsWith("eval hl.monitor({ output = \"TAILVIEW-"))
+                rules.insert(QString::fromUtf8(request.mid(qstrlen("eval hl.monitor({ output = \""), 10)), request);
+            if (request.startsWith("output create headless ")) {
+                const QString name = QString::fromUtf8(request.mid(qstrlen("output create headless ")));
+                if (outputs.contains(name))
+                    return "Name already taken";
+                outputs << name;
+                madeWith.insert(name, rules.value(name));
+            }
+            if (request.startsWith("output remove "))
+                outputs.removeAll(QString::fromUtf8(request.mid(qstrlen("output remove "))));
+            return "ok";
+        };
+        Hyprland hyprland(hypr.path());
+        VirtualScreens screens(&hyprland, drm.path());
+        bool started = false;
+        screens.start([&](const QString &) { started = true; });
+        QTRY_VERIFY(started);
+
+        QStringList made, errors;
+        const auto note = [&](const QString &output, const QString &error) {
+            made << output;
+            errors << error;
+        };
+        screens.create({QSize(1600, 1000), 1.25, 60}, note);
+        screens.create({QSize(1280, 800), 1, 60}, note);
+        QTRY_COMPARE(made, (QStringList{"TAILVIEW-1", "TAILVIEW-2"}));
+        QCOMPARE(errors, (QStringList{QString(), QString()}));
+        QVERIFY(madeWith.value("TAILVIEW-1").contains("1600x1000"));
+        QVERIFY(madeWith.value("TAILVIEW-2").contains("1280x800"));
+
+        // One wanted while another goes waits for it, and takes its name.
+        screens.remove("TAILVIEW-1");
+        screens.create({QSize(1440, 900), 1, 60}, note);
+        QTRY_COMPARE(made.size(), 3);
+        QCOMPARE(made.last(), QString("TAILVIEW-1"));
+        QVERIFY(madeWith.value("TAILVIEW-1").contains("1440x900"));
     }
 
     void aScreenMadeForAViewerIsMirroredHere() {
@@ -1588,6 +1839,33 @@ private slots:
         const auto move = protocol::parse(sent[1]);
         QVERIFY(move && move->type == protocol::InputEvent::Type::Move);
         QVERIFY(qAbs(move->x - 0.25) < 0.001 && qAbs(move->y - 0.5) < 0.001);
+    }
+
+    void aPointerAtRestSaysNothing() {
+        // Qt tells of the pointer again with every picture drawn under it.
+        RemoteInput input;
+        input.setSize({400, 100});
+        input.setActive(true);
+        int sent = 0;
+        connect(&input, &RemoteInput::sent, this, [&] { ++sent; });
+        const auto hover = [&](QPointF at, QPointF from) {
+            QHoverEvent event(QEvent::HoverMove, at, at, from);
+            QCoreApplication::sendEvent(&input, &event);
+        };
+        hover({100, 50}, {90, 50});
+        const int first = sent;
+        QVERIFY(first >= 1);
+        for (int i = 0; i < 5; ++i)
+            hover({100, 50}, {100, 50});
+        QCOMPARE(sent, first);
+        hover({101, 50}, {100, 50});
+        QVERIFY(sent > first);
+        // A new session hears of it wherever it is.
+        input.setActive(false);
+        input.setActive(true);
+        sent = 0;
+        hover({101, 50}, {101, 50});
+        QVERIFY(sent >= 1);
     }
 
     void thePointerLandsWhereThePictureIs() {

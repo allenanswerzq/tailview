@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.6 LANGUAGES C CXX)
+project(tailview VERSION 0.1.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,7 +24,8 @@ pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libavfilte
 pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon libva)
 
 # Wayland protocols. The viewer asks Hyprland to pass Super chords on to the
-# remote desktop (keyboard-shortcuts-inhibit); the host copies its screens
+# remote desktop (keyboard-shortcuts-inhibit), and to move the pointer where
+# that one's went (pointer-warp); the host copies its screens
 # (wlr-screencopy into linux-dmabuf buffers) and types and points on them
 # (virtual keyboard and pointer). The wlroots ones live in protocols/.
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
@@ -34,6 +35,7 @@ set(protocol_sources)
 foreach(xml
     ${WAYLAND_PROTOCOLS_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml
     ${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml
+    ${CMAKE_SOURCE_DIR}/protocols/pointer-warp-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/wlr-screencopy-unstable-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml
     ${CMAKE_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml)
