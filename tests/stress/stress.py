@@ -230,6 +230,14 @@ class Local:
                 return
         raise Abort(f"{self.display} didn't give {address} the keys")
 
+    def raise_window(self, address):
+        """Brings a window to the front, over a full-screen one too, without giving it the keys."""
+        for dispatch in ([f'hl.dsp.window.alter_zorder({{ mode = "top", window = "address:{address}" }})'],
+                         ["alterzorder", "top,address:" + address]):
+            if self.hyprctl("dispatch", *dispatch).strip() == "ok":
+                return
+        raise Abort(f"{self.display} didn't bring {address} to the front")
+
     def shot(self, geometry, kind="ppm", scale=1):
         x, y, w, h = geometry
         return subprocess.run(["grim", "-s", str(scale), "-t", kind, "-g", f"{x},{y} {w}x{h}", "-"],
@@ -611,9 +619,19 @@ class Stress:
 
     def expect(self, stream, text, sent, why):
         exp = {"stream": stream, "text": text.encode(), "sent": sent, "start": len(self.streams[stream].data),
-               "why": why, "done": False}
+               "starts": {name: len(s.data) for name, s in self.streams.items()}, "why": why, "done": False}
         self.expectations.append(exp)
         return exp
+
+    def split(self, exp):
+        """When the text's last letter came, if both windows have it between them.
+
+        The pointer takes the focus with it: moved onto the other window while
+        the host still types a burst, it takes the rest of the burst there."""
+        letters = sorted((stream.times[i], name, i, stream.data[i]) for name, stream in self.streams.items()
+                         for i in range(exp["starts"][name], len(stream.data)))
+        at = bytes(letter[3] for letter in letters).find(exp["text"])
+        return letters[at + len(exp["text"]) - 1][0] if at >= 0 else None
 
     def resolve(self, final=False):
         for stream in self.streams.values():
@@ -624,8 +642,11 @@ class Stress:
                 continue
             stream = self.streams[exp["stream"]]
             at = stream.data.find(exp["text"], exp["start"])
-            if at >= 0:
-                arrived = stream.times[at + len(exp["text"]) - 1] - self.agent.offset
+            last = stream.times[at + len(exp["text"]) - 1] if at >= 0 else self.split(exp)
+            if at < 0 and last is not None:
+                self.log("split", why=exp["why"], text=exp["text"].decode())
+            if last is not None:
+                arrived = last - self.agent.offset
                 exp.update(done=True, ms=(arrived - exp["sent"]) * 1000)
                 (self.burst_ms if exp["why"] == "burst" else self.input_ms).append(exp["ms"])
                 if exp["ms"] > self.args.stall_ms:
@@ -639,6 +660,16 @@ class Stress:
                                   "wanted": exp["text"].decode(), "got": got.decode("latin-1")})
                 self.log("lost", why=exp["why"], wanted=exp["text"].decode(), got=got.decode("latin-1"))
         self.expectations = [e for e in self.expectations if not e["done"]]
+
+    def landed(self, timeout=5):
+        """Waits for what was typed to reach the host. The host types a burst a key
+        at a time, so for a moment after one its keys still go down and up."""
+        end = time.time() + timeout
+        self.resolve()
+        while self.expectations and time.time() < end:
+            time.sleep(0.05)
+            self.resolve()
+        return not self.expectations
 
     # Where the pointer goes.
 
@@ -798,10 +829,15 @@ class Stress:
         decoy = self.local.client(self.decoy)
         by_click = decoy and not self.fullscreen and self.rng.random() < 0.5
         if by_click:
+            # A window made full screen since covers it, and would get the click.
+            self.local.raise_window(self.decoy)
             x, y = decoy["at"]
             w, h = decoy["size"]
             self.glide(x + w / 2, y + h / 2)
             self.input.click("left")
+            time.sleep(0.1)
+            if self.local.active() != self.decoy:
+                self.fail("click_elsewhere_kept_the_keys", active=self.local.active())
         else:
             self.local.focus(self.decoy)
         time.sleep(self.rng.uniform(0.15, 0.6))
@@ -961,6 +997,7 @@ class Stress:
     def a_tailview_disconnect(self):
         old = self.monitor
         self.wait_while_borrowed()
+        self.landed()
         self.tailview("q")
         self.wait_viewer_left()
         wait_for(lambda: old not in self.host_monitors(), 15, "the host to take its screen away")
@@ -1060,6 +1097,7 @@ class Stress:
     def health(self, why="periodic"):
         self.wait_while_borrowed()
         self.input.release_all()
+        self.landed()
         time.sleep(0.2)
         result = {"why": why}
         if not self.viewer.alive():
