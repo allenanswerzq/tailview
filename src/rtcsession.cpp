@@ -11,6 +11,9 @@
 
 #include <chrono>
 
+#include "rtcsettings.h"
+#include "rtcwords.h"
+
 namespace {
 
 int64_t nowUs() {
@@ -20,23 +23,6 @@ int64_t nowUs() {
 }
 
 const char *kTransportCcUri = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
-
-void initLogging() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        const QByteArray level = qgetenv("TAILVIEW_RTC_LOG");
-        rtc::LogLevel wanted = rtc::LogLevel::Error;
-        if (level == "warning")
-            wanted = rtc::LogLevel::Warning;
-        else if (level == "info")
-            wanted = rtc::LogLevel::Info;
-        else if (level == "debug")
-            wanted = rtc::LogLevel::Debug;
-        rtc::InitLogger(wanted, [](rtc::LogLevel, std::string message) {
-            qWarning("rtc: %s", message.c_str());
-        });
-    });
-}
 
 } // namespace
 
@@ -100,7 +86,7 @@ private:
 
 RtcSession::RtcSession(QObject *parent)
     : QObject(parent), m_alive(std::make_shared<std::atomic<bool>>(true)) {
-    initLogging();
+    rtcsettings::apply();
     m_localSsrc = QRandomGenerator::global()->generate() | 1;
 }
 
@@ -140,6 +126,9 @@ QString RtcSession::createOffer(CodecChoice codec, QString *error) {
                 case rtc::PeerConnection::State::Closed: emit stateChanged(State::Closed); break;
                 }
             });
+        });
+        m_pc->onIceStateChange([this](rtc::PeerConnection::IceState state) {
+            post([this, state] { emit note(QStringLiteral("ICE %1").arg(rtcwords::ice(int(state)))); });
         });
 
         // The channels first, as the browser viewer makes them.
@@ -370,4 +359,8 @@ RtcSession::Stats RtcSession::stats() const {
         stats.video = m_receiver->stats();
     stats.roundTripMs = m_roundTripMs;
     return stats;
+}
+
+QString RtcSession::path() const {
+    return m_pc ? rtcwords::path(*m_pc) : QString();
 }

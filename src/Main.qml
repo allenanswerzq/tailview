@@ -68,6 +68,24 @@ ApplicationWindow {
         toastTimer.restart()
     }
 
+    // What the chip over the picture says while the link has trouble.
+    function linkText() {
+        const host = backend.hostName
+        switch (backend.link) {
+        case "stalled": return qsTr("No answer from %1 for %2 s").arg(host).arg(backend.linkSeconds)
+        case "resizing": return qsTr("%1 is resizing the screen…").arg(host)
+        case "pictureLost": return qsTr("The picture from %1 got lost; asking for a new one").arg(host)
+        case "locked": return qsTr("%1 is locked").arg(host)
+        case "asleep": return qsTr("The screen on %1 is asleep").arg(host)
+        case "slow": return qsTr("The connection to %1 is slow").arg(host)
+        }
+        return ""
+    }
+
+    // For the log, should the window be what went wrong.
+    onVisibilityChanged: if (watching) backend.note("Window " + ["hidden", "shown", "windowed", "minimized", "maximized", "full screen"][visibility])
+    onActiveChanged: if (watching) backend.note(active ? "Window has the keyboard" : "Window lost the keyboard")
+
     onWatchingChanged: {
         if (watching) {
             videoLoader.active = true
@@ -345,11 +363,13 @@ ApplicationWindow {
             contentRect: videoLoader.item ? videoLoader.item.contentRect : Qt.rect(0, 0, width, height)
             cursorName: backend.cursorName
             cursorHidden: backend.cursorEmbedded
+            stalled: backend.link === "stalled"
             onDisconnectRequested: backend.stop()
             onFullScreenRequested: win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen()
             onStatsRequested: win.showStats = !win.showStats
             onCaptureToggled: win.toast(capturing ? qsTr("Shortcuts go to %1").arg(backend.hostName)
                                                   : qsTr("The desktop has its shortcuts back"))
+            onDroppedWhileStalled: count => win.toast(qsTr("%n keys and clicks made while the connection stalled were left out", "", count))
         }
 
         Rectangle {
@@ -406,6 +426,8 @@ ApplicationWindow {
                     qsTr("%1 at %2 × %3").arg(s.codec || "").arg(s.width || 0).arg(s.height || 0),
                     qsTr("%1 fps · %2 Mbit/s").arg(s.fps || 0).arg(s.mbps || 0),
                     qsTr("Round trip %1 ms").arg(s.rttMs >= 0 ? s.rttMs : "–"),
+                    qsTr("Keys take %1 ms there and back, %2 ms at best").arg(s.pingMs >= 0 ? s.pingMs : "–")
+                                                                         .arg(s.bestPingMs >= 0 ? s.bestPingMs : "–"),
                     s.hardware ? qsTr("Decoded on the GPU in %1 ms").arg(s.decodeMs || 0)
                                : qsTr("Decoded on the CPU in %1 ms").arg(s.decodeMs || 0),
                     qsTr("Packets lost: %1 · recovered: %2").arg(s.lost || 0).arg(s.recovered || 0)
@@ -414,11 +436,56 @@ ApplicationWindow {
         }
 
         Rectangle {
-            id: toastBox
-            objectName: "toast"
+            id: linkChip
+            objectName: "link"
             anchors.top: parent.top
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.topMargin: 16
+            visible: win.streaming && backend.link !== ""
+            width: Math.min(parent.width - 48, linkColumn.implicitWidth + 32)
+            height: linkColumn.implicitHeight + 20
+            radius: theme.radius
+            color: theme.background
+            border.color: backend.link === "stalled" || backend.link === "pictureLost" ? theme.colors.red
+                                                                                      : theme.colors.yellow
+
+            ColumnLayout {
+                id: linkColumn
+                anchors.fill: parent
+                anchors.topMargin: 10
+                anchors.bottomMargin: 10
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                spacing: 2
+
+                Label {
+                    objectName: "linkText"
+                    Layout.fillWidth: true
+                    text: win.linkText()
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    // What to do about it, where there is something.
+                    readonly property string hint: backend.link === "stalled"
+                                                   ? qsTr("Keys and clicks are left out until it answers")
+                                                   : backend.link === "asleep" ? qsTr("Move the pointer to wake it") : ""
+                    visible: hint !== ""
+                    text: hint
+                    color: theme.colors.muted
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
+
+        Rectangle {
+            id: toastBox
+            objectName: "toast"
+            anchors.top: linkChip.visible ? linkChip.bottom : parent.top
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.topMargin: linkChip.visible ? 8 : 16
             width: Math.min(parent.width - 48, toastLabel.implicitWidth + 32)
             height: toastLabel.implicitHeight + 20
             radius: theme.radius

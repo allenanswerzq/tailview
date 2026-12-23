@@ -44,8 +44,8 @@ late (a stall) or never arrives is counted.
 Pick a free agent display (hypr-watch agents) and the host's name as the
 viewer lists it:
 
-    tests/stress/stress.py --host omarchy-colorful-cvnb850i \
-        --display wayland-agent-009 --minutes 10
+    tests/stress/stress.py --host HOST \
+        --display wayland-agent-NNN --minutes 10
 
 Useful options:
 
@@ -112,4 +112,27 @@ lost, and 2 when the run could not start or had to stop.
 - wlinput.py: a keyboard and pointer for a Wayland display in plain Python.
   It uses the compositor's own keymap, so keys arrive as a real keyboard's
   would.
+- badlink.py: the bad network test, below
+
+## A bad network
+
+badlink.py makes the connection to a host bad on purpose and checks that
+the viewer notices and gets over it. It runs `tailview probe`, which has
+the host make a screen and types nothing, finds the port the host's side of
+that one session uses, and has `tc netem` on the host delay or drop what
+the host sends from that port only, in phases: fine, 300 ms slower,
+blackouts of 3 and 4 seconds, and one of 12. It checks that the viewer said
+the link was slow while it was, that the short blackouts showed as stalls
+and passed without starting the session over or being taken for slowness
+after, and that the long one showed as a stall, started the session over,
+and watched again. Whatever happens, the host's network is put back as it
+was when it ends.
+
+    tests/stress/badlink.py --host HOST
+
+--port picks a host on another port, --ssh how ssh reaches it, --iface the
+host's interface to this computer (tailscale0), and --wake how often to
+nudge the host's pointer so its screen stays awake. The host needs
+passwordless `sudo tc` and ssh access. The probe's own log goes to
+probe.log in ~/.local/state/tailview, beside the viewer's.
 

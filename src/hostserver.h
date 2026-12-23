@@ -93,6 +93,8 @@ public:
         std::function<void(const ScreenSpec &spec, ScreenMade done)> makeScreen;
         std::function<void(const QString &display, const ScreenSpec &spec, ScreenResized done)> resizeScreen;
         std::function<void(const QString &display)> removeScreen;
+        // Whether the session is locked and a display asleep, where the host can tell.
+        std::function<DesktopState(const QString &display)> desktopState;
     };
 
     HostServer(const Options &options, Hooks hooks, QObject *parent = nullptr);

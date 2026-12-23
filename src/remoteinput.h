@@ -16,6 +16,8 @@
 
 #include <memory>
 
+#include "protocol.h"
+
 class Backend;
 class KeyboardWatch;
 class ShortcutInhibitor;
@@ -31,6 +33,10 @@ class RemoteInput : public QQuickItem {
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
     Q_PROPERTY(QString cursorName READ cursorName WRITE setCursorName NOTIFY cursorChanged)
     Q_PROPERTY(bool cursorHidden READ cursorHidden WRITE setCursorHidden NOTIFY cursorChanged)
+    // The host isn't answering: what is typed and clicked meanwhile is left
+    // out, so it doesn't all land at once later, and only what lets go of a
+    // key or button the host has down goes.
+    Q_PROPERTY(bool stalled READ stalled WRITE setStalled NOTIFY stalledChanged)
 
 public:
     explicit RemoteInput(QQuickItem *parent = nullptr);
@@ -48,6 +54,8 @@ public:
     void setCursorName(const QString &name);
     bool cursorHidden() const { return m_cursorHidden; }
     void setCursorHidden(bool hidden);
+    bool stalled() const { return m_stalled; }
+    void setStalled(bool stalled);
 
     // Lets go of every key and button the host thinks is held.
     Q_INVOKABLE void releaseAll();
@@ -65,6 +73,9 @@ signals:
     void activeChanged();
     void capturingChanged();
     void cursorChanged();
+    void stalledChanged();
+    // The stall is over; this many keys and clicks were left out.
+    void droppedWhileStalled(int count);
     void disconnectRequested();
     void fullScreenRequested();
     void statsRequested();
@@ -91,7 +102,7 @@ private:
     QPointF remote(const QPointF &local) const;
     uint8_t modifiers() const;
     void send(const QByteArray &message, bool hover = false);
-    void move(const QPointF &local, bool hover);
+    void move(const QPointF &local, bool hover, protocol::Time time = {});
     bool chord(QKeyEvent *event);
     void updateCursor();
     void updateInhibitor();
@@ -106,6 +117,10 @@ private:
     bool m_capturing = true;
     QString m_cursorName;
     bool m_cursorHidden = false;
+    bool m_stalled = false;
+    int m_dropped = 0;
+    // The pointer moved while stalled: where it went goes once it is over.
+    bool m_moveOwed = false;
     QPointF m_position{0.5, 0.5};
     uint32_t m_sequence = 0;
     QSet<QByteArray> m_heldKeys;

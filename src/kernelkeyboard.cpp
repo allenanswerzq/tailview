@@ -60,12 +60,12 @@ KernelKeyboard::~KernelKeyboard() {
     ::close(m_fd);
 }
 
-void KernelKeyboard::key(uint32_t code, bool down) {
+bool KernelKeyboard::key(uint32_t code, bool down) {
     input_event events[2]{};
     events[0].type = EV_KEY;
     events[0].code = uint16_t(code);
     events[0].value = down ? 1 : 0;
     events[1].type = EV_SYN;
     events[1].code = SYN_REPORT;
-    [[maybe_unused]] const ssize_t written = ::write(m_fd, events, sizeof events);
+    return ::write(m_fd, events, sizeof events) == ssize_t(sizeof events);
 }

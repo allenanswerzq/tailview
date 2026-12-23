@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaEnum>
 #include <QNetworkAccessManager>
 #include <QTimer>
 
@@ -15,6 +16,7 @@
 
 #include "connection.h"
 #include "hostapi.h"
+#include "log.h"
 #include "protocol.h"
 #include "videodecoder.h"
 
@@ -93,8 +95,11 @@ int runProbe(const QStringList &arguments) {
     const QCommandLineOption scaleOption("scale", "The made screen's scale.", "scale", "1");
     const QCommandLineOption rateOption("rate", "The made screen's refresh rate, in Hz.", "hz");
     const QCommandLineOption resizeOption("resize", "Halfway through, asks the made screen to take this size.", "WxH");
+    const QCommandLineOption wakeOption(
+        "wake", "Every this many seconds, nudges the host's pointer, as a person would to wake its screen.",
+        "seconds");
     parser.addOptions({displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption,
-                       screenOption, scaleOption, rateOption, resizeOption});
+                       screenOption, scaleOption, rateOption, resizeOption, wakeOption});
     parser.addHelpOption();
     parser.process(arguments);
 
@@ -168,6 +173,8 @@ int runProbe(const QStringList &arguments) {
 
     QNetworkAccessManager network;
     VideoDecoder decoder;
+    // What the viewer's log says, on stderr and in probe.log beside it.
+    Log::open("probe");
     Connection connection(&network, &decoder);
     QElapsedTimer clock;
     clock.start();
@@ -184,6 +191,9 @@ int runProbe(const QStringList &arguments) {
     QJsonObject result{{"host", host.toString()}};
     // Each picture size in turn, as a made screen changes.
     QJsonArray sizes;
+    // How the link went: each change, when it came.
+    QJsonArray links;
+    LinkWatch::Status link = LinkWatch::Status::Fine;
     qint64 firstPictureMs = -1;
     VideoDecoder::Stats decodedAtStart;
     VideoReceiver::Stats receivedAtStart;
@@ -218,6 +228,14 @@ int runProbe(const QStringList &arguments) {
         result["lost"] = qint64(session.video.lost);
         result["keyframeRequests"] = qint64(session.video.keyframeRequests);
         result["rttMs"] = session.roundTripMs;
+        const LinkWatch &watch = connection.watch();
+        if (watch.active()) {
+            result["beats"] = watch.lastBeat().seq;
+            result["pingMs"] = watch.roundTripMs();
+            result["bestPingMs"] = watch.bestRoundTripMs();
+            result["beatJitterMs"] = watch.jitterMs();
+        }
+        result["links"] = links;
         if (watched > 0.5) {
             result["fps"] = qRound((decoded.decoded - decodedAtStart.decoded) / watched * 10) / 10.0;
             result["mbps"] = qRound((session.video.bytes - receivedAtStart.bytes) * 8 / watched / 1e4) / 100.0;
@@ -245,6 +263,22 @@ int runProbe(const QStringList &arguments) {
     QObject::connect(&connection, &Connection::stateChanged, qApp, [&] {
         if (connection.state() == Connection::State::Reconnecting)
             result["reconnects"] = result.value("reconnects").toInt() + 1;
+        // A screen asleep opens the session before any picture: the watch
+        // starts then.
+        if (connection.state() == Connection::State::Streaming && giveUp.isActive()) {
+            giveUp.stop();
+            watch.start(seconds * 1000);
+        }
+        if (!done)
+            links.append(QJsonObject{
+                {"ms", clock.elapsed()},
+                {"state", QLatin1String(QMetaEnum::fromType<Connection::State>().valueToKey(int(connection.state())))}});
+    });
+    QObject::connect(&connection, &Connection::linkChanged, qApp, [&] {
+        if (connection.link() == link || done)
+            return;
+        link = connection.link();
+        links.append(QJsonObject{{"ms", clock.elapsed()}, {"link", QLatin1String(LinkWatch::name(link))}});
     });
     const auto startTyping = [&] {
         if (hostListens && firstPictureMs >= 0 && sent < input.size() && !typer.isActive())
@@ -271,8 +305,10 @@ int runProbe(const QStringList &arguments) {
         decodedAtStart = decoder.stats();
         if (connection.session())
             receivedAtStart = connection.session()->stats().video;
-        giveUp.stop();
-        watch.start(seconds * 1000);
+        if (giveUp.isActive()) {
+            giveUp.stop();
+            watch.start(seconds * 1000);
+        }
         startTyping();
         if (resized.isValid())
             QTimer::singleShot(seconds * 500, qApp, [&] { connection.fitScreen(resized); });
@@ -323,6 +359,19 @@ int runProbe(const QStringList &arguments) {
                 start(reply.body);
         });
     });
+    QTimer nudge;
+    uint32_t nudges = 0;
+    nudge.setInterval(qMax(100, qRound(parser.value(wakeOption).toDouble() * 1000)));
+    QObject::connect(&nudge, &QTimer::timeout, qApp, [&] {
+        if (done || connection.state() != Connection::State::Streaming)
+            return;
+        Log::line(QStringLiteral("Nudging the host's pointer"));
+        links.append(QJsonObject{{"ms", clock.elapsed()}, {"nudged", true}});
+        const double x = ++nudges % 2 ? 0.52 : 0.5;
+        connection.sendInput(protocol::pointerMove(x, 0.5, 0, 1000 + nudges));
+    });
+    if (parser.isSet(wakeOption))
+        nudge.start();
 
     QCoreApplication::exec();
     return exitCode;

@@ -68,11 +68,27 @@ While watching, every key goes to the remote computer except these, pressed with
 | Q | Disconnect |
 | Z | Give the desktop its shortcuts back, or take them again |
 | F | Full screen |
-| S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, decode time, and lost packets |
+| S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, how long keys take there and back, decode time, and lost packets |
 
 Super chords, Super+Tab included, reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Only a binding made to ignore that request still acts here. Ctrl+Alt+Shift+Z hands the shortcuts back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming. If a launcher or switcher takes the keys from the window anyway, the keys you were holding are let go of on the remote computer.
 
 A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus.
+
+## When the picture stops
+
+While you watch, the host sends a heartbeat twice a second, saying how many pictures it has sent and whether its session is locked and its screen asleep, and the viewer pings it every second on the channel the keys take. So a picture that holds still has a reason, and a notice over it says which:
+
+| Notice | Means |
+| --- | --- |
+| No answer from *host* for *n* s | Nothing from the host for longer than its heartbeats ever take on this connection. Keys and clicks made meanwhile are left out, so they don't all land at once later; keys and buttons the host already has down are still let go of. A notice says how many were left out. After six seconds the viewer starts the session over, which takes under a second and keeps a screen of its own as it was. |
+| The picture from *host* got lost | The host sent pictures that never showed; the viewer asks for a fresh one. |
+| The screen on *host* is asleep | The host's screen is off, so it sends no pictures. Moving the pointer wakes it. A screen that is asleep when you start watching opens without a picture. |
+| The connection to *host* is slow | Keys take well longer there and back than this connection's best, or more packets are lost than it usually loses. |
+| *host* is locked | The host's session is locked. |
+
+Keys that come in a burst after a stall are typed spaced as they were pressed, from the time this computer's desktop gave each one, and at least a millisecond apart, so the host's key remapper takes them as typed. None waits more than 1.5 seconds past its arrival.
+
+Both sides keep a log in `~/.local/state/tailview/`: `viewer.log` on the viewer, `host.log` on the host, which also goes to the service's journal (`journalctl --user -u tailview-host`). Each is kept under 8 MB, with the one before it as `.1`. A session's lines start with the same tag on both computers, the first eight characters of its id, so `grep` for the tag on each to put the two sides together. They say how the connection went (its states, the network path, every change of notice and why, heartbeats that came late, keyframes asked for, resizes and how long they took), what the host's desktop did (locked, unlocked, screens asleep or awake, its own loop held up), and every ten seconds the numbers: pictures, bitrate, packets lost and recovered, round trips, and the keys the host paced or its desktop refused. `TAILVIEW_DEBUG=1` adds Qt's debug messages.
 
 ## How it works
 
@@ -85,6 +101,7 @@ On the host, the screen goes from the compositor to the network without the CPU 
 - When encoding takes longer than a frame, the next copy starts while the current frame encodes.
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
 - Keys arrive as physical key codes. The host types them on a kernel keyboard of its own for each viewer, which its key remapper and its layout treat as one more keyboard. Without access to `/dev/uinput`, it types them on a virtual keyboard that carries the desktop's own keymap, so the layout still decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
+- Keys, clicks, and the host's heartbeats go on a reliable data channel (SCTP). Its resends wait twice as long each time nothing answers, up to ten seconds by default, which after an outage of a few seconds held the keys back for seconds more while the picture moved again. Both sides cap the wait at a second, so keys flow again within a second of the network coming back.
 
 A screen of the viewer's own is a headless output Hyprland makes on the host's request socket, `TAILVIEW-1` and up, with a monitor rule set first so it starts at the viewer's size, scale, and refresh rate. Its size is the nearest Hyprland can make, no larger than the window: a whole number of logical pixels at a scale in 120ths, and even pixels for the encoder, within the largest picture the GPU's encoder says it takes. The host's own monitors are the ones the kernel lists as connectors; their settings are saved inside Hyprland while they mirror the screen, so a host that dies still leaves them to the next one to give back. Hyprland applies a monitor's settings on its next frame, so the host waits for each change to show in Hyprland's monitor list, and gives the monitors their settings back before the screen goes: a screen that goes while every other monitor mirrors it leaves Hyprland with no monitor in use, and focusing a window then, as Omarchy does when a monitor goes, crashes Hyprland. Windows are carried by their addresses, which stay the same while Omarchy renumbers workspaces by monitor. A viewer that drops out and reconnects finds its screen, and the windows on it, for as long as the host waits for a dropped viewer.
 

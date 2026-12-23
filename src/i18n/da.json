@@ -47,5 +47,19 @@
   "WebRTC made no offer.": "WebRTC lavede intet tilbud.",
   "The host answered without H.264 or H.265 video.": "Værten svarede uden H.264- eller H.265-video.",
   "A screen of its own": "En skærm for sig selv",
-  "Sized to this window, and resized with it": "Lavet i vinduets størrelse og følger det"
+  "Sized to this window, and resized with it": "Lavet i vinduets størrelse og følger det",
+  "The connection stalled.": "Forbindelsen gik i stå.",
+  "No answer from %1 for %2 s": "Intet svar fra %1 i %2 s",
+  "%1 is resizing the screen…": "%1 ændrer skærmens størrelse…",
+  "The picture from %1 got lost; asking for a new one": "Billedet fra %1 gik tabt; beder om et nyt",
+  "%1 is locked": "%1 er låst",
+  "The screen on %1 is asleep": "Skærmen på %1 sover",
+  "The connection to %1 is slow": "Forbindelsen til %1 er langsom",
+  "%n keys and clicks made while the connection stalled were left out": {
+    "one": "%n tast eller klik fra mens forbindelsen stod stille blev udeladt",
+    "other": "%n taster og klik fra mens forbindelsen stod stille blev udeladt"
+  },
+  "Keys take %1 ms there and back, %2 ms at best": "Taster tager %1 ms frem og tilbage, %2 ms i bedste fald",
+  "Keys and clicks are left out until it answers": "Taster og klik udelades, indtil den svarer",
+  "Move the pointer to wake it": "Flyt markøren for at vække den"
 }

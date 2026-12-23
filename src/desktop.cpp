@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <sys/mman.h>
@@ -297,6 +298,10 @@ public:
         wl_display_flush(m_display);
     }
 
+    int takeFailures() override {
+        return std::exchange(m_failures, 0);
+    }
+
 private:
     void moveTo(uint32_t time, double x, double y) {
         const auto scaled = [](double fraction) {
@@ -324,7 +329,8 @@ private:
         if (!code || (down ? !m_keys.insert(code).second : m_keys.erase(code) == 0))
             return;
         if (m_kernel) {
-            m_kernel->key(code, down);
+            if (!m_kernel->key(code, down))
+                ++m_failures;
             return;
         }
         zwp_virtual_keyboard_v1_key(m_keyboard, time, code,
@@ -353,6 +359,7 @@ private:
     std::set<uint32_t> m_keys;
     std::set<uint32_t> m_buttons;
     uint32_t m_mods[4] = {0, 0, 0, 0};
+    int m_failures = 0;
 };
 
 } // namespace

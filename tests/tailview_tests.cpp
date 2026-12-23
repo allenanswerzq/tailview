@@ -31,6 +31,8 @@
 #include "hostserver.h"
 #include "hostsession.h"
 #include "hyprland.h"
+#include "inputpacer.h"
+#include "linkwatch.h"
 #include "protocol.h"
 #include "remoteinput.h"
 #include "rtcsession.h"
@@ -280,6 +282,25 @@ private:
     std::shared_ptr<Received> m_received;
 };
 
+// Where keys go past the pacing: each with the moment it was handed on.
+struct Timed {
+    QList<protocol::InputEvent> events;
+    QList<int64_t> at;
+    int releases = 0;
+};
+class TimedInput : public InputSink {
+public:
+    explicit TimedInput(std::shared_ptr<Timed> timed) : m_timed(std::move(timed)) {}
+    void handle(const protocol::InputEvent &event) override {
+        m_timed->events << event;
+        m_timed->at << PacedInput::nowUs();
+    }
+    void releaseAll() override { ++m_timed->releases; }
+
+private:
+    std::shared_ptr<Timed> m_timed;
+};
+
 // A host on loopback with one 320 × 240 display, the pattern on it.
 HostServer::Hooks testHooks(const std::shared_ptr<Received> &received) {
     HostServer::Hooks hooks;
@@ -470,6 +491,230 @@ private slots:
         QCOMPARE(protocol::domCode(100), QByteArray("AltRight"));
         QCOMPARE(protocol::modifierFor("ShiftRight"), uint8_t(protocol::Shift));
         QCOMPARE(protocol::modifierFor("KeyA"), uint8_t(0));
+    }
+
+    void inputCarriesWhenItHappened() {
+        using Type = protocol::InputEvent::Type;
+        const auto key = protocol::parse(protocol::key(true, "KeyA", 0, false, 123456u));
+        QVERIFY(key && key->type == Type::KeyDown && key->code == "KeyA");
+        QVERIFY(key->time == protocol::Time(123456u));
+        const auto move = protocol::parse(protocol::pointerMove(0.5, 0.25, 0, 1, 0xfffffff0u));
+        QVERIFY(move && move->type == Type::Move && qAbs(move->y - 0.25) < 0.001);
+        QVERIFY(move->time == protocol::Time(0xfffffff0u));
+        const auto button = protocol::parse(protocol::pointerButton(true, 2, 0.5, 0.5, 0, 2, 7u));
+        QVERIFY(button && button->type == Type::ButtonDown && button->button == 2);
+        QVERIFY(button->time == protocol::Time(7u));
+        const auto wheel = protocol::parse(protocol::wheel(0.5, 0.5, 0, 50, 0, true, 9u));
+        QVERIFY(wheel && wheel->type == Type::Wheel && wheel->notches && wheel->dy == 50);
+        QVERIFY(wheel->time == protocol::Time(9u));
+        // A viewer from before says nothing of when.
+        const auto untimed = protocol::parse(protocol::key(false, "KeyA", 0));
+        QVERIFY(untimed && untimed->type == Type::KeyUp && !untimed->time);
+        QVERIFY(!protocol::parse(protocol::pointerMove(0.5, 0.5, 0, 1))->time);
+        QVERIFY(!protocol::parse(protocol::wheel(0.5, 0.5, 0, 50, 0))->time);
+    }
+
+    void keysArriveSpacedAsTheyWereTyped() {
+        using Type = protocol::InputEvent::Type;
+        const auto event = [](Type type, protocol::Time time = {}) {
+            protocol::InputEvent made;
+            made.type = type;
+            made.code = "KeyA";
+            made.time = time;
+            return made;
+        };
+        const int64_t at = 1000000000;
+        {
+            // Typed 50 and 70 ms apart, they all came at once after a stall.
+            InputPacing pacing;
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1000u), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1050u), at), at + 50000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 1120u), at), at + 120000);
+            // One that comes later than its gap goes as it comes.
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 1130u), at + 500000), at + 500000);
+        }
+        {
+            // Without times, keys go a millisecond apart; moves add nothing.
+            InputPacing pacing;
+            QCOMPARE(pacing.schedule(event(Type::KeyDown), at), at);
+            QCOMPARE(pacing.schedule(event(Type::Move), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp), at), at + 1000);
+            QCOMPARE(pacing.schedule(event(Type::Move), at), at + 1000);
+        }
+        {
+            // The viewer's clock wraps; a move made before, come late, waits for nothing.
+            InputPacing pacing;
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0xfffffff0u), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 0x10u), at), at + 32000);
+            QCOMPARE(pacing.schedule(event(Type::Move, 0x08u), at), at + 32000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0x20u), at), at + 48000);
+        }
+        {
+            // A long pause is kept a second long, and nothing goes more than
+            // 1.5 s after it came, though keys stay a millisecond apart.
+            InputPacing pacing;
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 0u), at), at);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 5000u), at), at + 1000000);
+            QCOMPARE(pacing.schedule(event(Type::KeyDown, 5800u), at), at + 1500000);
+            QCOMPARE(pacing.schedule(event(Type::KeyUp, 5801u), at), at + 1501000);
+        }
+
+        // Twenty keys at once: the first goes now, the rest in order, a
+        // millisecond apart at least as the desktop gets them.
+        auto timed = std::make_shared<Timed>();
+        PacedInput paced(std::make_unique<TimedInput>(timed));
+        const int64_t now = PacedInput::nowUs();
+        const auto code = [](int i) { return QByteArray("Key") + char('A' + i / 2); };
+        for (int i = 0; i < 20; ++i) {
+            protocol::InputEvent key = event(i % 2 ? Type::KeyUp : Type::KeyDown);
+            key.code = code(i);
+            paced.handle(key, now);
+        }
+        QCOMPARE(timed->events.size(), 1);
+        QTRY_COMPARE(timed->events.size(), 20);
+        // The sink reads the clock a moment after it is handed a key.
+        const int64_t slack = 20;
+        for (int i = 1; i < 20; ++i) {
+            QCOMPARE(timed->events[i].code, code(i));
+            QVERIFY2(timed->at[i] - timed->at[i - 1] >= 1000 - slack,
+                     qPrintable(QString::number(timed->at[i] - timed->at[i - 1])));
+        }
+        const PacedInput::Numbers numbers = paced.takeNumbers();
+        QCOMPARE(numbers.events, 20);
+        QCOMPARE(numbers.paced, 19);
+        QVERIFY(numbers.deepest >= 1);
+        QCOMPARE(paced.takeNumbers().events, 0);
+
+        // Letting go of everything drops what still waits.
+        QTest::qWait(20);
+        for (int i = 0; i < 5; ++i)
+            paced.handle(event(i % 2 ? Type::KeyUp : Type::KeyDown), PacedInput::nowUs());
+        QCOMPARE(timed->events.size(), 21);
+        paced.releaseAll();
+        QCOMPARE(timed->releases, 1);
+        QTest::qWait(30);
+        QCOMPARE(timed->events.size(), 21);
+    }
+
+    void theLinkSaysWhatIsWrong() {
+        using Status = LinkWatch::Status;
+        const auto beat = [](qint64 seq, qint64 frames = -1) {
+            LinkWatch::Beat made;
+            made.seq = seq;
+            made.everyMs = 500;
+            made.frames = frames;
+            return made;
+        };
+        {
+            // A host that never beats is never judged.
+            LinkWatch watch;
+            QVERIFY(!watch.active());
+            QCOMPARE(watch.status(100000), Status::Fine);
+            QVERIFY(!watch.givesUp(100000));
+            // Beats on time: no word for two of them is a stall, for twelve
+            // the viewer starts over.
+            QCOMPARE(watch.beat(beat(1), 0, 0), qint64(-1));
+            QCOMPARE(watch.beat(beat(2), 500, 0), qint64(500));
+            QCOMPARE(watch.stallAfterMs(), 1000);
+            QCOMPARE(watch.status(1400), Status::Fine);
+            QCOMPARE(watch.status(1600), Status::Stalled);
+            QVERIFY(!watch.givesUp(6400));
+            QVERIFY(watch.givesUp(6500));
+        }
+        {
+            // Beats that wander give them longer.
+            LinkWatch watch;
+            qint64 now = 0;
+            for (int i = 0; i < 40; ++i)
+                watch.beat(beat(i), now += i % 2 ? 200 : 800, 0);
+            QVERIFY2(watch.jitterMs() > 200, qPrintable(QString::number(watch.jitterMs())));
+            QVERIFY(watch.stallAfterMs() > 1800);
+            QCOMPARE(watch.status(now + 1100), Status::Fine);
+        }
+        {
+            // What the host says it is doing, the most telling first.
+            LinkWatch watch;
+            LinkWatch::Beat said = beat(1);
+            said.locked = 1;
+            said.screenOn = 0;
+            watch.beat(said, 0, 0);
+            QCOMPARE(watch.status(100), Status::Asleep);
+            said.screenOn = 1;
+            watch.beat(said, 500, 0);
+            QCOMPARE(watch.status(600), Status::Locked);
+            said.resizing = 1;
+            watch.beat(said, 1000, 0);
+            QCOMPARE(watch.status(1100), Status::Resizing);
+            // Nothing heard for long outweighs what the last beat said.
+            QCOMPARE(watch.status(3000), Status::Stalled);
+            said.resizing = 0;
+            said.locked = 0;
+            watch.beat(said, 3000, 0);
+            QCOMPARE(watch.status(3100), Status::Fine);
+        }
+        {
+            // The host sends ten pictures a beat, and none show.
+            LinkWatch watch;
+            watch.beat(beat(1, 0), 0, 5);
+            watch.beat(beat(2, 10), 500, 5);
+            watch.beat(beat(3, 20), 1000, 5);
+            QCOMPARE(watch.status(1100), Status::Fine);
+            watch.beat(beat(4, 30), 1500, 5);
+            QCOMPARE(watch.status(1600), Status::PictureLost);
+            watch.video(6, 0, 0, 1700);
+            QCOMPARE(watch.status(1700), Status::Fine);
+        }
+        {
+            // A screen that holds still sends nothing, and loses nothing.
+            LinkWatch watch;
+            for (int i = 0; i < 10; ++i)
+                watch.beat(beat(i, 3), i * 500, 1);
+            QCOMPARE(watch.status(4600), Status::Fine);
+        }
+        {
+            // One slow round trip is a blip; the middle of the last three is slowness.
+            LinkWatch watch;
+            watch.beat(beat(1), 0, 0);
+            watch.roundTrip(20, 100);
+            watch.roundTrip(22, 200);
+            watch.roundTrip(21, 300);
+            watch.roundTrip(400, 400);
+            QCOMPARE(watch.bestRoundTripMs(), 20);
+            QCOMPARE(watch.roundTripMs(), 22);
+            QCOMPARE(watch.status(400), Status::Fine);
+            watch.roundTrip(300, 450);
+            QCOMPARE(watch.roundTripMs(), 300);
+            QCOMPARE(watch.status(460), Status::Slow);
+            // It stays up a while, so it doesn't blink.
+            for (qint64 t = 500; t <= 3000; t += 500)
+                watch.beat(beat(t / 500 + 1), t, 0);
+            QCOMPARE(watch.status(3400), Status::Slow);
+            watch.beat(beat(8), 3500, 0);
+            QCOMPARE(watch.status(3500), Status::Fine);
+        }
+        {
+            // Packets lost well past what this connection loses.
+            LinkWatch watch;
+            watch.beat(beat(1), 0, 0);
+            watch.video(0, 0, 0, 0);
+            watch.video(0, 100, 0, 250);
+            QCOMPARE(watch.status(250), Status::Fine);
+            watch.video(0, 200, 10, 500);
+            QCOMPARE(watch.status(500), Status::Slow);
+        }
+
+        const auto read = LinkWatch::readBeat(QJsonObject{
+            {"type", "beat"}, {"seq", 7}, {"every", 500}, {"frames", 30}, {"locked", true}, {"screenOn", false}});
+        QVERIFY(read);
+        QCOMPARE(read->seq, qint64(7));
+        QCOMPARE(read->everyMs, 500);
+        QCOMPARE(read->frames, qint64(30));
+        QCOMPARE(read->sinceFrameMs, qint64(-1));
+        QCOMPARE(read->locked, 1);
+        QCOMPARE(read->screenOn, 0);
+        QCOMPARE(read->resizing, -1);
+        QVERIFY(!LinkWatch::readBeat(QJsonObject{{"type", "beat"}}));
+        QVERIFY(!LinkWatch::readBeat(QJsonObject{{"type", "pong"}, {"every", 500}}));
     }
 
     void receiverReassemblesFragmentedFrames() {
@@ -754,6 +999,42 @@ private slots:
         connection.stop();
         QTRY_COMPARE(server.sessionCount(), 0);
         QVERIFY(received->releases >= 1);
+    }
+
+    void theHostsBeatsReachTheViewer() {
+        auto received = std::make_shared<Received>();
+        auto locked = std::make_shared<std::atomic<int>>(0);
+        HostServer::Hooks hooks = testHooks(received);
+        hooks.desktopState = [locked](const QString &) { return DesktopState{locked->load(), 1}; };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        Connection::Options options;
+        options.display = "TEST-1";
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+
+        // The host beats as often as it says, and answers pings.
+        QTRY_VERIFY(connection.watch().active());
+        QCOMPARE(connection.watch().lastBeat().everyMs, HostSession::kBeatMs);
+        QTRY_VERIFY(connection.watch().roundTripMs() >= 0);
+        QCOMPARE(connection.link(), LinkWatch::Status::Fine);
+        // The host's desktop locks, and unlocks: the viewer hears of both.
+        locked->store(1);
+        QTRY_COMPARE(connection.link(), LinkWatch::Status::Locked);
+        locked->store(0);
+        QTRY_COMPARE(connection.link(), LinkWatch::Status::Fine);
+
+        // When a key was typed goes all the way to the desktop.
+        connection.sendInput(protocol::key(true, "KeyA", 0, false, 4242u));
+        QTRY_COMPARE(received->events.size(), 1);
+        QVERIFY(received->events[0].time == protocol::Time(4242u));
+
+        connection.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
     }
 
     void aScreenIsMadeAsNearTheWindowAsItCanBe() {
@@ -1224,6 +1505,47 @@ private slots:
         key(QEvent::KeyPress, Qt::Key_Z, 44);
         key(QEvent::KeyRelease, Qt::Key_Z, 44);
         QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyZ", 0), protocol::key(false, "KeyZ", 0)}));
+    }
+
+    void inputMadeWhileTheHostIsQuietIsLeftOut() {
+        RemoteInput input;
+        input.setSize({400, 100});
+        input.setActive(true);
+        QList<QByteArray> sent;
+        connect(&input, &RemoteInput::sent, this, [&](const QByteArray &message, bool) { sent << message; });
+        QSignalSpy dropped(&input, &RemoteInput::droppedWhileStalled);
+        const auto key = [&](QEvent::Type type, int qtKey, quint32 evdev, quint64 time) {
+            QKeyEvent event(type, qtKey, {}, evdev + 8, 0, 0);
+            event.setTimestamp(time);
+            QCoreApplication::sendEvent(&input, &event);
+        };
+
+        // The desktop's time of each key goes with it.
+        key(QEvent::KeyPress, Qt::Key_A, 30, 4242);
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyA", 0, false, 4242u)}));
+        sent.clear();
+
+        // The host stops answering. B is left out; letting go of A goes,
+        // since the host has it down; letting go of B doesn't.
+        input.setStalled(true);
+        key(QEvent::KeyPress, Qt::Key_B, 48, 4300);
+        key(QEvent::KeyRelease, Qt::Key_A, 30, 4310);
+        key(QEvent::KeyRelease, Qt::Key_B, 48, 4320);
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(false, "KeyA", 0, false, 4310u)}));
+        QHoverEvent hover(QEvent::HoverMove, QPointF(100, 50), QPointF(100, 50), QPointF(90, 50));
+        QCoreApplication::sendEvent(&input, &hover);
+        QCOMPARE(sent.size(), 1);
+        QVERIFY(dropped.isEmpty());
+
+        // It answers again: the viewer hears how much was left out, and the
+        // host where the pointer went meanwhile.
+        input.setStalled(false);
+        QCOMPARE(dropped.count(), 1);
+        QCOMPARE(dropped.value(0).value(0).toInt(), 1);
+        QCOMPARE(sent.size(), 2);
+        const auto move = protocol::parse(sent[1]);
+        QVERIFY(move && move->type == protocol::InputEvent::Type::Move);
+        QVERIFY(qAbs(move->x - 0.25) < 0.001 && qAbs(move->y - 0.5) < 0.001);
     }
 
     void thePointerLandsWhereThePictureIs() {

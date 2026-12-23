@@ -5,6 +5,7 @@
 // It ends when the viewer says goodbye, when the connection is gone for good,
 // or when the screen can't be copied any more.
 
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QObject>
 #include <QString>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "hostparts.h"
+#include "inputpacer.h"
 #include "screenspec.h"
 
 namespace rtc {
@@ -39,6 +41,11 @@ class HostSession : public QObject {
 public:
     // Wi-Fi blinks; a viewer gone this long is gone.
     static constexpr int kDropLimitMs = 8000;
+    // How often the viewer hears from the host, said in each beat, so it can
+    // tell a connection that stalled from a screen that holds still.
+    static constexpr int kBeatMs = 500;
+    // How often the log hears how the session goes.
+    static constexpr int kSummaryMs = 10000;
 
     HostSession(const QString &id, const QString &clientId, const StreamRequest &request,
                 std::unique_ptr<VideoSource> source, std::unique_ptr<InputSink> input, QObject *parent = nullptr);
@@ -66,6 +73,12 @@ public:
     // Tells the viewer its screen has the size it asked for (screenWanted),
     // or why not.
     void screenApplied(const ScreenSpec &spec, const QString &error);
+    // Where the beats learn whether the session is locked and the screen asleep.
+    void setDesktopState(std::function<DesktopState(const QString &display)> state) {
+        m_desktopState = std::move(state);
+    }
+    // The session's first eight characters, which the viewer's log uses too.
+    QString tag() const { return m_id.left(8); }
 
 signals:
     void ended(const QString &why);
@@ -73,6 +86,16 @@ signals:
     void screenWanted(const ScreenSpec &spec);
 
 private:
+    // Pictures sent, counted on the source's thread.
+    struct Sent {
+        std::atomic<uint64_t> frames{0};
+        std::atomic<uint64_t> keyframes{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<int64_t> lastUs{0};
+        // When a resize was done, until the first picture after it.
+        std::atomic<int64_t> resizedUs{0};
+    };
+
     void gathered();
     void connectionState(int state);
     void channelArrived(const std::shared_ptr<rtc::DataChannel> &channel);
@@ -80,13 +103,16 @@ private:
     void videoOpened();
     void sourceFailed(const QString &why);
     void sendText(const QString &text);
+    void beat();
+    void summarize();
+    void say(const QString &line) const;
 
     QString m_id;
     QString m_clientId;
     StreamRequest m_request;
     QString m_screen;
     std::unique_ptr<VideoSource> m_source;
-    std::unique_ptr<InputSink> m_input;
+    std::unique_ptr<PacedInput> m_input;
     std::shared_ptr<rtc::PeerConnection> m_pc;
     std::shared_ptr<rtc::Track> m_video;
     std::shared_ptr<rtc::DataChannel> m_inputChannel;
@@ -95,6 +121,22 @@ private:
     QTimer m_gatherLimit;
     QTimer m_connectLimit;
     QTimer m_dropLimit;
+    QTimer m_beat;
+    QTimer m_summary;
+    QElapsedTimer m_clock;
+    std::shared_ptr<Sent> m_sent;
+    std::function<DesktopState(const QString &)> m_desktopState;
+    qint64 m_beatSeq = 0;
+    qint64 m_lastBeatMs = -1;
+    qint64 m_lastPingMs = -1;
+    int m_pings = 0;
+    int m_keyframeAsks = 0;
+    bool m_resizing = false;
+    qint64 m_resizeSinceMs = -1;
+    qint64 m_lastSummaryMs = 0;
+    uint64_t m_summaryFrames = 0;
+    uint64_t m_summaryKeyframes = 0;
+    uint64_t m_summaryBytes = 0;
     bool m_started = false;
     bool m_ended = false;
     // Whether this session still wants the calls its network thread posts.

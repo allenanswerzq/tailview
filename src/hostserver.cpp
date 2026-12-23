@@ -426,10 +426,11 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
     const QString peer = TailnetGuard::plain(socket->peerAddress()).toString();
     auto *session = new HostSession(id, clientId, request, std::move(source), std::move(input), this);
     session->setScreen(screen);
+    session->setDesktopState(m_hooks.desktopState);
     m_sessions.append(session);
     connect(session, &HostSession::ended, this, [this, session, peer](const QString &why) {
-        emit note(QStringLiteral("%1 stopped watching %2: %3").arg(peer, session->display(),
-                                                       why.isEmpty() ? QStringLiteral("closed") : why));
+        emit note(QStringLiteral("[%1] %2 stopped watching %3: %4")
+                      .arg(session->tag(), peer, session->display(), why.isEmpty() ? QStringLiteral("closed") : why));
         // Its screen waits for the viewer to come back, unless the viewer
         // said goodbye or took it into a new session already.
         if (const QString screen = session->takeScreen(); !screen.isEmpty())
@@ -440,10 +441,12 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
             [this, session](const ScreenSpec &wanted) { resizeScreen(session, wanted); });
     emit sessionsChanged(sessionCount());
     if (screen.isEmpty())
-        emit note(QStringLiteral("%1 watches %2 (%3, %4 fps)").arg(peer, request.display, codec).arg(request.fps));
+        emit note(QStringLiteral("[%1] %2 watches %3 (%4, %5 fps)")
+                      .arg(session->tag(), peer, request.display, codec)
+                      .arg(request.fps));
     else
-        emit note(QStringLiteral("%1 watches a screen of its own, %2 × %3 at scale %4 (%5, %6 fps)")
-                      .arg(peer)
+        emit note(QStringLiteral("[%1] %2 watches a screen of its own, %3, %4 × %5 at scale %6 (%7, %8 fps)")
+                      .arg(session->tag(), peer, screen)
                       .arg(spec.pixels.width())
                       .arg(spec.pixels.height())
                       .arg(spec.scale)

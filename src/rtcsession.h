@@ -66,6 +66,8 @@ public:
 
     Negotiated negotiated() const;
     Stats stats() const;
+    // The addresses the connection goes between, once it is connected.
+    QString path() const;
 
     // Runs on the network thread, and must return quickly.
     std::function<void(EncodedFrame &&)> onFrame;
@@ -74,6 +76,8 @@ signals:
     void stateChanged(RtcSession::State state);
     void inputOpened();
     void hostMessage(const QByteArray &data, bool text);
+    // A line for the log.
+    void note(const QString &line);
 
 private:
     class Handler;

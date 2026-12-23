@@ -47,5 +47,19 @@
   "WebRTC made no offer.": "WebRTC made no offer.",
   "The host answered without H.264 or H.265 video.": "The host answered without H.264 or H.265 video.",
   "A screen of its own": "A screen of its own",
-  "Sized to this window, and resized with it": "Sized to this window, and resized with it"
+  "Sized to this window, and resized with it": "Sized to this window, and resized with it",
+  "The connection stalled.": "The connection stalled.",
+  "No answer from %1 for %2 s": "No answer from %1 for %2 s",
+  "%1 is resizing the screen…": "%1 is resizing the screen…",
+  "The picture from %1 got lost; asking for a new one": "The picture from %1 got lost; asking for a new one",
+  "%1 is locked": "%1 is locked",
+  "The screen on %1 is asleep": "The screen on %1 is asleep",
+  "The connection to %1 is slow": "The connection to %1 is slow",
+  "%n keys and clicks made while the connection stalled were left out": {
+    "one": "%n key or click made while the connection stalled was left out",
+    "other": "%n keys and clicks made while the connection stalled were left out"
+  },
+  "Keys take %1 ms there and back, %2 ms at best": "Keys take %1 ms there and back, %2 ms at best",
+  "Keys and clicks are left out until it answers": "Keys and clicks are left out until it answers",
+  "Move the pointer to wake it": "Move the pointer to wake it"
 }

@@ -34,6 +34,11 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantMap stats READ stats NOTIFY statsChanged)
     Q_PROPERTY(QString cursorName READ cursorName NOTIFY cursorChanged)
     Q_PROPERTY(bool cursorEmbedded READ cursorEmbedded NOTIFY cursorChanged)
+    // What's wrong with the link while watching, or empty: stalled, slow,
+    // pictureLost, locked, asleep or resizing.
+    Q_PROPERTY(QString link READ link NOTIFY linkChanged)
+    // How long the host hasn't been heard from, while stalled.
+    Q_PROPERTY(int linkSeconds READ linkSeconds NOTIFY linkChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -52,6 +57,8 @@ public:
     QVariantMap stats() const { return m_stats; }
     QString cursorName() const { return m_cursorName; }
     bool cursorEmbedded() const { return m_cursorEmbedded; }
+    QString link() const;
+    int linkSeconds() const;
 
     Q_INVOKABLE void refresh();
     // Starts watching the display on this row. viewer is where the picture
@@ -69,6 +76,8 @@ public:
     Q_INVOKABLE void removeHost(int row);
     Q_INVOKABLE void dismissMessage();
     Q_INVOKABLE void setVideoSink(QObject *sink);
+    // A line for the log, about the window.
+    Q_INVOKABLE void note(const QString &line);
 
     bool sendInput(const QByteArray &message);
     bool sendHover(const QByteArray &message);
@@ -85,6 +94,7 @@ signals:
     void messageChanged();
     void statsChanged();
     void cursorChanged();
+    void linkChanged();
 
 private:
     struct Current {
@@ -127,4 +137,9 @@ private:
     uint64_t m_lastDecoded = 0;
     uint64_t m_lastBytes = 0;
     qint64 m_lastStatsMs = -1;
+    // The log hears how watching goes every so often.
+    qint64 m_lastSummaryMs = -1;
+    VideoReceiver::Stats m_summaryVideo;
+    uint64_t m_summaryDecoded = 0;
+    uint64_t m_summaryDropped = 0;
 };

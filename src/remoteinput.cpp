@@ -8,6 +8,7 @@
 
 #include "backend.h"
 #include "keyboardwatch.h"
+#include "log.h"
 #include "protocol.h"
 #include "shortcutinhibitor.h"
 
@@ -21,6 +22,12 @@ constexpr quint32 kXkbOffset = 8;
 // typed, so a key held here is let go of on the host soon after the window
 // loses the keys.
 constexpr int kKeyboardPollMs = 100;
+
+// When the desktop says the input happened, which the host spaces keys by;
+// none for one made up here.
+protocol::Time when(const QInputEvent *event) {
+    return event->timestamp() ? protocol::Time(uint32_t(event->timestamp())) : std::nullopt;
+}
 
 } // namespace
 
@@ -108,6 +115,22 @@ void RemoteInput::setCursorHidden(bool hidden) {
     emit cursorChanged();
 }
 
+void RemoteInput::setStalled(bool stalled) {
+    if (stalled == m_stalled)
+        return;
+    m_stalled = stalled;
+    if (!stalled) {
+        if (m_moveOwed && m_active)
+            send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence));
+        m_moveOwed = false;
+        if (m_dropped > 0) {
+            Log::line(QStringLiteral("Left out %1 keys and clicks while the host wasn't answering").arg(m_dropped));
+            emit droppedWhileStalled(std::exchange(m_dropped, 0));
+        }
+    }
+    emit stalledChanged();
+}
+
 void RemoteInput::updateCursor() {
     if (!m_active)
         unsetCursor();
@@ -160,9 +183,14 @@ void RemoteInput::send(const QByteArray &message, bool hover) {
     emit sent(message, hover);
 }
 
-void RemoteInput::move(const QPointF &local, bool hover) {
+void RemoteInput::move(const QPointF &local, bool hover, protocol::Time time) {
     m_position = remote(local);
-    send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence), hover);
+    if (m_stalled) {
+        m_settle.stop();
+        m_moveOwed = true;
+        return;
+    }
+    send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence, time), hover);
     if (hover)
         m_settle.start();
 }
@@ -265,8 +293,12 @@ void RemoteInput::keyPressEvent(QKeyEvent *event) {
     const QByteArray code = scanCode > kXkbOffset ? protocol::domCode(scanCode - kXkbOffset) : QByteArray();
     if (code.isEmpty() || m_heldKeys.contains(code))
         return;
+    if (m_stalled) {
+        ++m_dropped;
+        return;
+    }
     m_heldKeys.insert(code);
-    send(protocol::key(true, code, modifiers()));
+    send(protocol::key(true, code, modifiers(), false, when(event)));
 }
 
 void RemoteInput::keyReleaseEvent(QKeyEvent *event) {
@@ -283,7 +315,7 @@ void RemoteInput::keyReleaseEvent(QKeyEvent *event) {
     const QByteArray code = scanCode > kXkbOffset ? protocol::domCode(scanCode - kXkbOffset) : QByteArray();
     if (!m_heldKeys.remove(code))
         return;
-    send(protocol::key(false, code, modifiers()));
+    send(protocol::key(false, code, modifiers(), false, when(event)));
 }
 
 void RemoteInput::mousePressEvent(QMouseEvent *event) {
@@ -299,9 +331,15 @@ void RemoteInput::mousePressEvent(QMouseEvent *event) {
     pollKeyboard();
     m_settle.stop();
     m_position = remote(event->position());
+    if (m_stalled) {
+        ++m_dropped;
+        m_moveOwed = true;
+        return;
+    }
     m_heldButtons.insert(button);
-    send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence));
-    send(protocol::pointerButton(true, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence));
+    send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence, when(event)));
+    send(protocol::pointerButton(true, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence,
+                                 when(event)));
 }
 
 void RemoteInput::mouseMoveEvent(QMouseEvent *event) {
@@ -312,7 +350,7 @@ void RemoteInput::mouseMoveEvent(QMouseEvent *event) {
     event->accept();
     // A drag goes on the reliable channel: losing a step of it would move
     // what's dragged to the wrong place.
-    move(event->position(), m_heldButtons.isEmpty());
+    move(event->position(), m_heldButtons.isEmpty(), when(event));
 }
 
 void RemoteInput::mouseReleaseEvent(QMouseEvent *event) {
@@ -325,7 +363,8 @@ void RemoteInput::mouseReleaseEvent(QMouseEvent *event) {
     if (!m_heldButtons.remove(button))
         return;
     m_position = remote(event->position());
-    send(protocol::pointerButton(false, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence));
+    send(protocol::pointerButton(false, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence,
+                                 when(event)));
 }
 
 void RemoteInput::mouseDoubleClickEvent(QMouseEvent *event) {
@@ -344,7 +383,7 @@ void RemoteInput::hoverMoveEvent(QHoverEvent *event) {
         event->ignore();
         return;
     }
-    move(event->position(), true);
+    move(event->position(), true, when(event));
 }
 
 void RemoteInput::wheelEvent(QWheelEvent *event) {
@@ -363,8 +402,10 @@ void RemoteInput::wheelEvent(QWheelEvent *event) {
         delta = -QPointF(event->angleDelta()) / 120.0 * kPixelsPerNotch;
     if (delta.isNull())
         return;
+    if (m_stalled)
+        return;
     const QPointF at = remote(event->position());
-    send(protocol::wheel(at.x(), at.y(), float(delta.x()), float(delta.y()), modifiers(), notches));
+    send(protocol::wheel(at.x(), at.y(), float(delta.x()), float(delta.y()), modifiers(), notches, when(event)));
 }
 
 void RemoteInput::focusOutEvent(QFocusEvent *event) {

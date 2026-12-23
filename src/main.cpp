@@ -17,6 +17,7 @@
 
 #include "backend.h"
 #include "host.h"
+#include "log.h"
 #include "probe.h"
 #include "remoteinput.h"
 #include "theme.h"
@@ -64,6 +65,8 @@ int main(int argc, char *argv[]) {
     // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName("tailview");
     app.setWindowIcon(QIcon::fromTheme("tailview", QIcon(":/tailview.svg")));
+    Log::open("viewer");
+    Log::line(QStringLiteral("tailview %1 starting; this log is %2").arg(app.applicationVersion(), Log::path()));
 
     QQuickStyle::setStyle("Material");
 

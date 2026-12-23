@@ -56,4 +56,13 @@ public:
     virtual void handle(const protocol::InputEvent &event) = 0;
     // Lets go of every key and button still held down.
     virtual void releaseAll() = 0;
+    // How many keys the desktop wouldn't take since the last call.
+    virtual int takeFailures() { return 0; }
+};
+
+// What the desktop is doing to a display, as far as the host can tell: -1
+// where it can't, else 0 or 1.
+struct DesktopState {
+    int locked = -1;
+    int screenOn = -1;
 };

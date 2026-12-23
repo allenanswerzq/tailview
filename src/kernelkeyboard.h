@@ -22,8 +22,8 @@ public:
     KernelKeyboard(const KernelKeyboard &) = delete;
     KernelKeyboard &operator=(const KernelKeyboard &) = delete;
 
-    // An evdev key code goes down or up.
-    void key(uint32_t code, bool down);
+    // An evdev key code goes down or up; false when the kernel didn't take it.
+    bool key(uint32_t code, bool down);
 
 private:
     explicit KernelKeyboard(int fd) : m_fd(fd) {}

@@ -18,13 +18,19 @@ enum Modifier : uint8_t { Shift = 1, Control = 2, Alt = 4, Meta = 8 };
 // without the flag the pixels come from a touchpad.
 enum WheelFlag : uint8_t { WheelPixels = 1, WheelHasPosition = 2, WheelNotches = 4 };
 
+// When the viewer's desktop says the input happened, in its own milliseconds
+// (any clock, wrapping): the host spaces keys as they were typed with it. It
+// goes at a message's end, where a host before it reads nothing.
+using Time = std::optional<uint32_t>;
+
 // Positions are fractions of the remote display, 0 to 1 on each axis.
-QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence);
+QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence, Time time = {});
 // Buttons count as the DOM does: 0 left, 1 middle, 2 right, 3 back, 4 forward.
-QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence);
+QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence,
+                         Time time = {});
 // Deltas in pixels, positive scrolling down and right.
-QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool notches = false);
-QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat = false);
+QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool notches = false, Time time = {});
+QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat = false, Time time = {});
 
 // One message as the host reads it.
 struct InputEvent {
@@ -39,6 +45,7 @@ struct InputEvent {
     bool notches = false;
     QByteArray code;
     bool repeat = false;
+    Time time;
 };
 // Nothing for a message that is cut short or of a kind the host doesn't know.
 std::optional<InputEvent> parse(const QByteArray &message);

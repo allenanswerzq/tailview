@@ -41,6 +41,22 @@ float readF32(const QByteArray &in, int offset) {
     return value;
 }
 
+QByteArray withTime(QByteArray out, Time time) {
+    if (!time)
+        return out;
+    const int at = int(out.size());
+    out.resize(at + 4);
+    putU32(out, at, *time);
+    return out;
+}
+
+// The time at offset, where the message has one.
+Time readTime(const QByteArray &in, int offset) {
+    if (in.size() < offset + 4)
+        return std::nullopt;
+    return qFromLittleEndian<uint32_t>(reinterpret_cast<const uchar *>(in.constData() + offset));
+}
+
 const QHash<quint32, QByteArray> &evdevToDom() {
     // Linux key codes and the names browsers give the same keys (KeyboardEvent.code),
     // so a key leaves one keyboard and lands on the other as the same key.
@@ -85,17 +101,17 @@ const QHash<quint32, QByteArray> &evdevToDom() {
 
 } // namespace
 
-QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence) {
+QByteArray pointerMove(double x, double y, uint8_t modifiers, uint32_t sequence, Time time) {
     QByteArray out(10, '\0');
     out[0] = char(0x01);
     out[1] = char(modifiers);
     putU16(out, 2, position(x));
     putU16(out, 4, position(y));
     putU32(out, 6, sequence);
-    return out;
+    return withTime(out, time);
 }
 
-QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence) {
+QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modifiers, uint32_t sequence, Time time) {
     QByteArray out(11, '\0');
     out[0] = char(down ? 0x02 : 0x03);
     out[1] = char(modifiers);
@@ -103,10 +119,10 @@ QByteArray pointerButton(bool down, int button, double x, double y, uint8_t modi
     putU16(out, 3, position(x));
     putU16(out, 5, position(y));
     putU32(out, 7, sequence);
-    return out;
+    return withTime(out, time);
 }
 
-QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool notches) {
+QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool notches, Time time) {
     QByteArray out(15, '\0');
     out[0] = char(0x04);
     out[1] = char(modifiers);
@@ -115,17 +131,17 @@ QByteArray wheel(double x, double y, float dx, float dy, uint8_t modifiers, bool
     putU16(out, 5, position(y));
     putF32(out, 7, dx);
     putF32(out, 11, dy);
-    return out;
+    return withTime(out, time);
 }
 
-QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat) {
+QByteArray key(bool down, const QByteArray &code, uint8_t modifiers, bool repeat, Time time) {
     const QByteArray name = code.left(255);
     QByteArray out(4, '\0');
     out[0] = char(down ? 0x05 : 0x06);
     out[1] = char(modifiers);
     out[2] = char(repeat ? 1 : 0);
     out[3] = char(name.size());
-    return out + name;
+    return withTime(out + name, time);
 }
 
 std::optional<InputEvent> parse(const QByteArray &message) {
@@ -140,6 +156,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.type = InputEvent::Type::Move;
         event.x = readPosition(message, 2);
         event.y = readPosition(message, 4);
+        event.time = readTime(message, 10);
         return event;
     case 0x02:
     case 0x03:
@@ -149,6 +166,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.button = uint8_t(message[2]);
         event.x = readPosition(message, 3);
         event.y = readPosition(message, 5);
+        event.time = readTime(message, 11);
         return event;
     case 0x04: {
         if (message.size() < 15)
@@ -163,6 +181,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.dy = readF32(message, 11);
         if (!std::isfinite(event.dx) || !std::isfinite(event.dy))
             return std::nullopt;
+        event.time = readTime(message, 15);
         return event;
     }
     case 0x05:
@@ -175,6 +194,7 @@ std::optional<InputEvent> parse(const QByteArray &message) {
         event.type = type == 0x05 ? InputEvent::Type::KeyDown : InputEvent::Type::KeyUp;
         event.repeat = message[2] != 0;
         event.code = message.mid(4, length);
+        event.time = readTime(message, 4 + length);
         return event;
     }
     default:

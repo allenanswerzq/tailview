@@ -4,6 +4,8 @@
 // WebRTC session, a fresh session when the connection drops or no picture
 // comes, and what the host says along the way (cursor shapes, the end).
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QSize>
@@ -12,6 +14,7 @@
 
 #include <memory>
 
+#include "linkwatch.h"
 #include "rtcsession.h"
 #include "screenspec.h"
 
@@ -46,6 +49,16 @@ public:
     State state() const { return m_state; }
     QString codecName() const;
     RtcSession *session() const { return m_rtc.get(); }
+    // How the link is doing while the picture comes; Fine before and after.
+    LinkWatch::Status link() const;
+    // How long no word came from the host, while stalled.
+    int stalledSeconds() const;
+    const LinkWatch &watch() const { return m_watch; }
+    // Keyframes asked for since the last call.
+    int takeKeyframeAsks() { return std::exchange(m_keyframeAsks, 0); }
+    // The session's first eight characters, as the host's log has them.
+    QString tag() const;
+    void say(const QString &line) const;
 
     bool sendInput(const QByteArray &message);
     bool sendHover(const QByteArray &message);
@@ -59,6 +72,7 @@ signals:
     void cursorEmbeddedChanged(bool embedded);
     // The session ended on its own, and won't come back by itself.
     void ended(const QString &reason);
+    void linkChanged();
 
 private:
     void open();
@@ -68,6 +82,12 @@ private:
     void setState(State state);
     void hostMessage(const QByteArray &data, bool text);
     void sendScreen();
+    void watchLink();
+    void ping();
+    void askForKeyframe(const QString &why);
+    // Before the first picture: opens the session should the screen there
+    // sleep, and asks for a keyframe should the host's pictures not show.
+    void awaitPicture(const LinkWatch::Beat &beat, qint64 now);
 
     QNetworkAccessManager *m_network;
     QPointer<VideoDecoder> m_decoder;
@@ -87,4 +107,21 @@ private:
     QTimer m_watchdog;
     QTimer m_dropped;
     QTimer m_retry;
+    QElapsedTimer m_clock;
+    LinkWatch m_watch;
+    QTimer m_linkTimer;
+    QTimer m_pingTimer;
+    QHash<qint64, qint64> m_pings;
+    qint64 m_pingId = 0;
+    LinkWatch::Status m_link = LinkWatch::Status::Fine;
+    qint64 m_linkSinceMs = 0;
+    int m_stalledSeconds = 0;
+    qint64 m_lastKeyframeAskMs = -1;
+    int m_keyframeAsks = 0;
+    qint64 m_openedMs = 0;
+    qint64 m_firstBeatMs = -1;
+    // Pings sent before this came back across a stall.
+    qint64 m_stallEndedMs = -1;
+    qint64 m_screenAskedMs = -1;
+    QSize m_pictureSize;
 };

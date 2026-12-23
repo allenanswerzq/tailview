@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "log.h"
 #include "videodecoder.h"
 
 namespace {
@@ -23,6 +24,7 @@ namespace {
 constexpr int kHostPort = 7450;
 // A peer that runs no host answers at once or never; this is "never".
 constexpr int kProbeTimeoutMs = 2500;
+constexpr qint64 kSummaryMs = 10000;
 
 QString settingsPath() {
     return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/tailview/hosts.conf";
@@ -87,6 +89,7 @@ Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject 
         m_cursorEmbedded = embedded;
         emit cursorChanged();
     });
+    connect(m_connection, &Connection::linkChanged, this, &Backend::linkChanged);
     loadManualHosts();
     refresh();
 }
@@ -104,6 +107,19 @@ QString Backend::state() const {
     case Connection::State::Reconnecting: return QStringLiteral("reconnecting");
     }
     return QStringLiteral("idle");
+}
+
+QString Backend::link() const {
+    const LinkWatch::Status status = m_connection->link();
+    return status == LinkWatch::Status::Fine ? QString() : QString::fromLatin1(LinkWatch::name(status));
+}
+
+int Backend::linkSeconds() const {
+    return m_connection->stalledSeconds();
+}
+
+void Backend::note(const QString &line) {
+    m_connection->say(line);
 }
 
 QUrl Backend::hostUrl(const QString &address) {
@@ -316,6 +332,7 @@ void Backend::connectTo(int row, const QVariantMap &viewer) {
     m_current.hostHasH265 = host.codecs.isEmpty() || host.codecs.contains("H265");
     m_current.madeScreen = at.made;
     setMessage({});
+    m_lastSummaryMs = -1;
 
     options.display = m_current.displayId;
     options.hostHasH265 = m_current.hostHasH265;
@@ -407,6 +424,9 @@ void Backend::updateStats() {
     stats["rttMs"] = session.roundTripMs;
     stats["lost"] = qint64(session.video.lost);
     stats["recovered"] = qint64(session.video.recovered);
+    const LinkWatch &watch = m_connection->watch();
+    stats["pingMs"] = watch.roundTripMs();
+    stats["bestPingMs"] = watch.bestRoundTripMs();
     stats["fps"] = 0;
     stats["mbps"] = 0.0;
     // A new session starts its counts over.
@@ -421,4 +441,42 @@ void Backend::updateStats() {
     m_lastBytes = session.video.bytes;
     m_stats = stats;
     emit statsChanged();
+
+    // A line now and then, with how the stretch since the last one went.
+    if (m_lastSummaryMs < 0 || session.video.packets < m_summaryVideo.packets || decoded.decoded < m_summaryDecoded) {
+        m_lastSummaryMs = now;
+        m_summaryVideo = session.video;
+        m_summaryDecoded = decoded.decoded;
+        m_summaryDropped = decoded.dropped;
+        return;
+    }
+    if (now - m_lastSummaryMs < kSummaryMs)
+        return;
+    const double seconds = (now - m_lastSummaryMs) / 1000.0;
+    const VideoReceiver::Stats &was = m_summaryVideo;
+    m_connection->say(
+        QStringLiteral("%1 fps, %2 Mbit/s, %3 × %4 %5 decoded on the %6 in %7 ms (%8 dropped); packets %9 come, "
+                       "%10 asked for again, %11 recovered, %12 lost; %13 keyframes asked for; round trip %14 ms "
+                       "(ICE %15 ms, best %16 ms); beats every %17 ms, jitter %18 ms")
+            .arg(qRound((decoded.decoded - m_summaryDecoded) / seconds))
+            .arg((session.video.bytes - was.bytes) * 8 / seconds / 1e6, 0, 'f', 2)
+            .arg(decoded.size.width())
+            .arg(decoded.size.height())
+            .arg(m_connection->codecName(), decoded.hardware ? QStringLiteral("GPU") : QStringLiteral("CPU"))
+            .arg(decoded.decodeMs, 0, 'f', 1)
+            .arg(decoded.dropped - m_summaryDropped)
+            .arg(session.video.packets - was.packets)
+            .arg(session.video.nacked - was.nacked)
+            .arg(session.video.recovered - was.recovered)
+            .arg(session.video.lost - was.lost)
+            .arg(m_connection->takeKeyframeAsks())
+            .arg(watch.roundTripMs())
+            .arg(session.roundTripMs)
+            .arg(watch.bestRoundTripMs())
+            .arg(watch.lastBeat().everyMs)
+            .arg(watch.jitterMs()));
+    m_lastSummaryMs = now;
+    m_summaryVideo = session.video;
+    m_summaryDecoded = decoded.decoded;
+    m_summaryDropped = decoded.dropped;
 }

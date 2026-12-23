@@ -17,9 +17,11 @@
 #include <unistd.h>
 
 #include "desktop.h"
+#include "desktopwatch.h"
 #include "hostserver.h"
 #include "hyprland.h"
 #include "kernelkeyboard.h"
+#include "log.h"
 #include "screencapture.h"
 #include "videoencoder.h"
 #include "virtualscreens.h"
@@ -39,7 +41,7 @@ constexpr int kHyprlandLimitMs = 5000;
 constexpr int kShowLimitMs = 5000;
 
 void say(const QString &line) {
-    std::fprintf(stderr, "%s\n", qPrintable(line));
+    Log::line(line);
 }
 
 // Runs events until the work started says it has finished, for ms at most.
@@ -112,6 +114,8 @@ int runHost(const QStringList &arguments) {
                                          QStringLiteral("Lets this computer's own loopback watch too, for tests."));
     parser.addOptions({portOption, addressOption, nameOption, renderNodeOption, localOption});
     parser.process(arguments);
+    Log::open(QStringLiteral("host"));
+    say(QStringLiteral("tailview %1 host starting; this log is %2").arg(QCoreApplication::applicationVersion(), Log::path()));
 
     Desktop desktop;
     QString error;
@@ -196,6 +200,12 @@ int runHost(const QStringList &arguments) {
         return std::make_unique<ScreenSource>(request, renderNode);
     };
     hooks.input = [&desktop](const QString &display) { return desktop.createInput(display); };
+    // Its own connection to Hyprland, so its questions never wait behind a
+    // screen being made.
+    Hyprland watchedHyprland;
+    DesktopWatch desktopWatch(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
+    desktopWatch.start();
+    hooks.desktopState = [&desktopWatch](const QString &display) { return desktopWatch.state(display); };
 
     // Made after the desktop and the screens, so every session's keyboard
     // goes first, and the screens are taken away once no one watches them.

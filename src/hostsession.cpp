@@ -9,6 +9,10 @@
 
 #include <rtc/rtc.hpp>
 
+#include "log.h"
+#include "rtcsettings.h"
+#include "rtcwords.h"
+
 namespace {
 
 // RTP payloads small enough for any path, WireGuard's included.
@@ -17,6 +21,19 @@ constexpr size_t kMaxFragment = 1100;
 constexpr size_t kNackHistory = 2048;
 constexpr int kGatherLimitMs = 2000;
 constexpr int kConnectLimitMs = 20000;
+// A beat this much past due means the host's own loop was held up.
+constexpr int kLateBeatMs = 250;
+// The viewer pings every second; a gap this long is worth a line.
+constexpr int kPingGapMs = 2500;
+
+QString compact(const QJsonObject &object) {
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+int64_t steadyUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 struct VideoOffer {
     std::string mid;
@@ -98,17 +115,26 @@ QString chooseCodec(const QStringList &offered, const QStringList &supported, co
 HostSession::HostSession(const QString &id, const QString &clientId, const StreamRequest &request,
                          std::unique_ptr<VideoSource> source, std::unique_ptr<InputSink> input, QObject *parent)
     : QObject(parent), m_id(id), m_clientId(clientId), m_request(request), m_source(std::move(source)),
-      m_input(std::move(input)), m_alive(std::make_shared<std::atomic<bool>>(true)) {
+      m_input(input ? std::make_unique<PacedInput>(std::move(input)) : nullptr), m_sent(std::make_shared<Sent>()),
+      m_alive(std::make_shared<std::atomic<bool>>(true)) {
+    m_clock.start();
     m_gatherLimit.setSingleShot(true);
     m_connectLimit.setSingleShot(true);
     m_dropLimit.setSingleShot(true);
     connect(&m_gatherLimit, &QTimer::timeout, this, &HostSession::gathered);
     connect(&m_connectLimit, &QTimer::timeout, this, [this] { end(QStringLiteral("The viewer never connected.")); });
     connect(&m_dropLimit, &QTimer::timeout, this, [this] { end(QStringLiteral("The viewer went away.")); });
+    m_beat.setTimerType(Qt::PreciseTimer);
+    connect(&m_beat, &QTimer::timeout, this, &HostSession::beat);
+    connect(&m_summary, &QTimer::timeout, this, &HostSession::summarize);
 }
 
 HostSession::~HostSession() {
     end();
+}
+
+void HostSession::say(const QString &line) const {
+    Log::line(QStringLiteral("[%1] %2").arg(tag(), line));
 }
 
 void HostSession::answer(const QString &offer, const QHostAddress &local, Answered done) {
@@ -128,6 +154,7 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
         config.disableAutoNegotiation = true;
         if (!local.isNull())
             config.bindAddress = local.toString().toStdString();
+        rtcsettings::apply();
         m_pc = std::make_shared<rtc::PeerConnection>(config);
 
         // Each callback runs on the network thread, and only posts: it must
@@ -137,6 +164,10 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
         const auto later = [alive](std::function<void()> call) { postIfAlive(alive, std::move(call)); };
         m_pc->onStateChange([later, self](rtc::PeerConnection::State state) {
             later([self, state] { self->connectionState(int(state)); });
+        });
+        const QString tag = this->tag();
+        m_pc->onIceStateChange([tag](rtc::PeerConnection::IceState state) {
+            Log::line(QStringLiteral("[%1] ICE %2").arg(tag, rtcwords::ice(int(state))));
         });
         m_pc->onGatheringStateChange([later, self](rtc::PeerConnection::GatheringState state) {
             if (state == rtc::PeerConnection::GatheringState::Complete)
@@ -151,9 +182,11 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
                 } else if (const auto *binary = std::get_if<rtc::binary>(&data)) {
                     const QByteArray bytes(reinterpret_cast<const char *>(binary->data()), qsizetype(binary->size()));
                     if (const auto event = protocol::parse(bytes)) {
-                        later([self, event = *event] {
+                        // When it came, before the main loop gets to it.
+                        const int64_t arrived = PacedInput::nowUs();
+                        later([self, event = *event, arrived] {
                             if (self->m_input && !self->m_ended)
-                                self->m_input->handle(event);
+                                self->m_input->handle(event, arrived);
                         });
                     }
                 }
@@ -186,6 +219,7 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
         m_video->chainMediaHandler(std::make_shared<rtc::RtcpNackResponder>(kNackHistory));
         m_video->chainMediaHandler(std::make_shared<rtc::PliHandler>([later, self] {
             later([self] {
+                ++self->m_keyframeAsks;
                 if (self->m_source && self->m_started)
                     self->m_source->requestKeyframe();
             });
@@ -222,10 +256,14 @@ void HostSession::gathered() {
 
 void HostSession::connectionState(int state) {
     using State = rtc::PeerConnection::State;
+    say(QStringLiteral("Connection %1").arg(rtcwords::state(state)));
     switch (State(state)) {
     case State::Connected:
         m_connectLimit.stop();
         m_dropLimit.stop();
+        if (m_pc)
+            if (const QString path = rtcwords::path(*m_pc); !path.isEmpty())
+                say(QStringLiteral("Connected from %1").arg(path));
         break;
     case State::Disconnected:
         if (!m_dropLimit.isActive())
@@ -254,19 +292,55 @@ void HostSession::channelArrived(const std::shared_ptr<rtc::DataChannel> &channe
     // The pointer is drawn into the picture, so the viewer hides its own.
     sendText(QString::fromUtf8(QJsonDocument(QJsonObject{{"type", "cursor-embedded"}, {"embedded", true}})
                                    .toJson(QJsonDocument::Compact)));
+    m_lastSummaryMs = m_clock.elapsed();
+    m_beat.start(kBeatMs);
+    m_summary.start(kSummaryMs);
+    beat();
 }
 
 void HostSession::textArrived(const QString &text) {
     if (text == QLatin1String("request-keyframe") && m_source && m_started) {
+        ++m_keyframeAsks;
         m_source->requestKeyframe();
         return;
     }
     const QJsonObject message = QJsonDocument::fromJson(text.toUtf8()).object();
-    if (message.value("type").toString() == QLatin1String("screen") && !m_screen.isEmpty() && !m_ended)
-        emit screenWanted(ScreenSpec::fromJson(message));
+    const QString type = message.value("type").toString();
+    if (type == QLatin1String("ping")) {
+        // At once, on the channel keys come on, so the viewer learns how long they take.
+        sendText(compact(QJsonObject{{"type", "pong"}, {"id", message.value("id")}}));
+        const qint64 now = m_clock.elapsed();
+        if (m_lastPingMs >= 0 && now - m_lastPingMs > kPingGapMs)
+            say(QStringLiteral("No ping from the viewer for %1 ms").arg(now - m_lastPingMs));
+        m_lastPingMs = now;
+        ++m_pings;
+        return;
+    }
+    if (type == QLatin1String("screen") && !m_screen.isEmpty() && !m_ended) {
+        const ScreenSpec spec = ScreenSpec::fromJson(message);
+        say(QStringLiteral("The viewer wants its screen %1 × %2 at scale %3")
+                .arg(spec.pixels.width())
+                .arg(spec.pixels.height())
+                .arg(spec.scale));
+        m_resizing = true;
+        m_resizeSinceMs = m_clock.elapsed();
+        emit screenWanted(spec);
+    }
 }
 
 void HostSession::screenApplied(const ScreenSpec &spec, const QString &error) {
+    const qint64 took = m_resizeSinceMs >= 0 ? m_clock.elapsed() - m_resizeSinceMs : -1;
+    if (error.isEmpty())
+        say(QStringLiteral("Screen now %1 × %2 at scale %3, %4 ms after it was asked for")
+                .arg(spec.pixels.width())
+                .arg(spec.pixels.height())
+                .arg(spec.scale)
+                .arg(took));
+    else
+        say(QStringLiteral("Couldn't resize the screen in %1 ms: %2").arg(took).arg(error));
+    m_resizing = false;
+    m_resizeSinceMs = -1;
+    m_sent->resizedUs = steadyUs();
     QJsonObject message = spec.toJson();
     message["type"] = "screen";
     if (!error.isEmpty())
@@ -289,12 +363,26 @@ void HostSession::videoOpened() {
     // Frames carry the time they were made, on RTP's 90 kHz clock.
     const auto video = m_video;
     const auto start = std::chrono::steady_clock::now();
+    const auto sent = m_sent;
+    const QString tag = this->tag();
     VideoSource::Sink sink;
-    sink.frame = [video, start](const uint8_t *data, size_t size, bool keyframe) {
+    sink.frame = [video, start, sent, tag](const uint8_t *data, size_t size, bool keyframe) {
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
         rtc::FrameInfo info(uint32_t(elapsed * 9 / 100));
         info.isKeyFrame = keyframe;
+        const int64_t now = steadyUs();
+        ++sent->frames;
+        sent->bytes += size;
+        if (keyframe)
+            ++sent->keyframes;
+        sent->lastUs = now;
+        if (const int64_t resized = sent->resizedUs.exchange(0); resized > 0)
+            Log::line(QStringLiteral("[%1] First picture after the resize, %2 ms after it (%3 KB%4)")
+                          .arg(tag)
+                          .arg((now - resized) / 1000)
+                          .arg(size / 1024)
+                          .arg(keyframe ? QStringLiteral(", a keyframe") : QString()));
         try {
             if (video->isOpen())
                 video->sendFrame(reinterpret_cast<const rtc::byte *>(data), size, info);
@@ -305,11 +393,13 @@ void HostSession::videoOpened() {
     HostSession *self = this;
     sink.failed = [alive, self](const QString &why) { postIfAlive(alive, [self, why] { self->sourceFailed(why); }); };
     QString error;
+    say(QStringLiteral("Sending %1").arg(m_request.display));
     if (!m_source->start(std::move(sink), &error))
         sourceFailed(error);
 }
 
 void HostSession::sourceFailed(const QString &why) {
+    say(QStringLiteral("The screen's pictures stopped: %1").arg(why));
     // A screen that went away: the viewer picks another one and asks again.
     if (why == QLatin1String("display-configuration-changed"))
         sendText(why);
@@ -322,6 +412,10 @@ void HostSession::sourceFailed(const QString &why) {
 void HostSession::end(const QString &why) {
     if (m_ended)
         return;
+    if (m_beat.isActive())
+        summarize();
+    m_beat.stop();
+    m_summary.stop();
     m_ended = true;
     *m_alive = false;
     m_gatherLimit.stop();
@@ -344,4 +438,75 @@ void HostSession::end(const QString &why) {
     } catch (const std::exception &) {
     }
     emit ended(why);
+}
+
+void HostSession::beat() {
+    if (m_ended)
+        return;
+    const qint64 now = m_clock.elapsed();
+    // The timer fires on the host's main loop: late means that loop was busy.
+    if (m_lastBeatMs >= 0 && now - m_lastBeatMs > kBeatMs + kLateBeatMs)
+        say(QStringLiteral("The host was busy: a beat went %1 ms late").arg(now - m_lastBeatMs - kBeatMs));
+    m_lastBeatMs = now;
+    QJsonObject beat{
+        {"type", "beat"},
+        {"seq", ++m_beatSeq},
+        {"every", kBeatMs},
+        {"frames", qint64(m_sent->frames.load())},
+    };
+    if (const int64_t last = m_sent->lastUs.load(); last > 0)
+        beat["sinceFrameMs"] = qint64((steadyUs() - last) / 1000);
+    if (m_desktopState) {
+        const DesktopState state = m_desktopState(display());
+        if (state.locked >= 0)
+            beat["locked"] = state.locked == 1;
+        if (state.screenOn >= 0)
+            beat["screenOn"] = state.screenOn == 1;
+    }
+    if (!m_screen.isEmpty())
+        beat["resizing"] = m_resizing;
+    sendText(compact(beat));
+}
+
+void HostSession::summarize() {
+    const qint64 now = m_clock.elapsed();
+    const double seconds = std::max<qint64>(1, now - m_lastSummaryMs) / 1000.0;
+    const uint64_t frames = m_sent->frames, keyframes = m_sent->keyframes, bytes = m_sent->bytes;
+    const int64_t last = m_sent->lastUs;
+    size_t unsent = 0;
+    try {
+        if (m_inputChannel)
+            unsent = m_inputChannel->bufferedAmount();
+    } catch (const std::exception &) {
+    }
+    QString line = QStringLiteral("Sent %1 pictures (%2 keyframes) at %3 Mbit/s, the last %4 ms ago; "
+                                  "%5 keyframes asked for; %6 pings; %7 bytes waiting to go")
+                       .arg(frames - m_summaryFrames)
+                       .arg(keyframes - m_summaryKeyframes)
+                       .arg((bytes - m_summaryBytes) * 8 / seconds / 1e6, 0, 'f', 2)
+                       .arg(last > 0 ? (steadyUs() - last) / 1000 : -1)
+                       .arg(m_keyframeAsks)
+                       .arg(m_pings)
+                       .arg(unsent);
+    if (m_input) {
+        const PacedInput::Numbers input = m_input->takeNumbers();
+        if (input.events > 0 || input.writeFailures > 0)
+            line += QStringLiteral("; input: %1 events, %2 paced, %3 queued at most, held %4 ms at most, "
+                                   "%5%6 keys the desktop refused")
+                        .arg(input.events)
+                        .arg(input.paced)
+                        .arg(input.deepest)
+                        .arg(input.longestHoldUs / 1000)
+                        .arg(input.worstLateMs >= 0
+                                 ? QStringLiteral("%1 ms later than the quickest at most, ").arg(input.worstLateMs)
+                                 : QString())
+                        .arg(input.writeFailures);
+    }
+    say(line);
+    m_lastSummaryMs = now;
+    m_summaryFrames = frames;
+    m_summaryKeyframes = keyframes;
+    m_summaryBytes = bytes;
+    m_keyframeAsks = 0;
+    m_pings = 0;
 }
