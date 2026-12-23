@@ -30,6 +30,7 @@ public:
     static QByteArray lua(const QString &text);
 
     bool isAvailable() const;
+    const QString &folder() const { return m_folder; }
     // Where Hyprland tells what happens, line by line (socket2).
     QString eventsSocket() const;
 

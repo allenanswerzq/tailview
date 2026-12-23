@@ -24,10 +24,12 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include "backend.h"
 #include "connection.h"
+#include "coveredwindows.h"
 #include "hostserver.h"
 #include "hostsession.h"
 #include "hyprland.h"
@@ -434,6 +436,47 @@ QByteArray clientsJson(qsizetype monitor, const QJsonObject &workspace) {
     return QJsonDocument(clients).toJson(QJsonDocument::Compact);
 }
 
+// Windows a desktop may keep out of screen captures, as Hyprland keeps them:
+// what a rule says of each, and what was set on it, which goes before the rule.
+struct Coverable {
+    int monitor = 0;
+    bool rule = false;
+    std::optional<bool> set;
+    bool hidden() const { return set.value_or(rule); }
+};
+
+// Answers what CoveredWindows asks of windows, and does what it sets.
+QByteArray answerFor(QMap<QByteArray, Coverable> &windows, const QByteArray &monitors, const QByteArray &request) {
+    if (request.startsWith("[[BATCH]]")) {
+        QByteArrayList answers;
+        for (const QByteArray &one : request.mid(9).split(';'))
+            answers << answerFor(windows, monitors, one);
+        return answers.join("\n\n\n");
+    }
+    if (request == "j/monitors all")
+        return monitors;
+    if (request == "j/clients") {
+        QJsonArray clients;
+        for (auto it = windows.cbegin(); it != windows.cend(); ++it)
+            clients.append(QJsonObject{{"address", QString(it.key())}, {"class", "app-" + QString(it.key())},
+                                       {"monitor", it->monitor}});
+        return QJsonDocument(clients).toJson(QJsonDocument::Compact);
+    }
+    static const QRegularExpression address("address:(0x[0-9a-f]+)");
+    const auto window = windows.find(address.match(request).captured(1).toLatin1());
+    if (window == windows.end())
+        return "window not found";
+    if (request.startsWith("j/getprop"))
+        return window->hidden() ? "{\"no_screen_share\": true}" : "{\"no_screen_share\": false}";
+    static const QRegularExpression value("(?:value = \"|no_screen_share )(unset|0|1)");
+    const QString to = value.match(request).captured(1);
+    if (to == "unset")
+        window->set.reset();
+    else
+        window->set = to == "1";
+    return "ok";
+}
+
 HostServer::Options loopback(bool allowLocal) {
     HostServer::Options options;
     options.port = 0;
@@ -797,6 +840,119 @@ private slots:
         // A key may have moved it without a word.
         watch.keyPressed();
         QTRY_COMPARE(looks, 2);
+    }
+
+    void hiddenWindowsShowOnlyWhereSomeoneWatches_data() {
+        QTest::addColumn<bool>("lua");
+        QTest::newRow("Lua") << true;
+        QTest::newRow("before Lua") << false;
+    }
+
+    void hiddenWindowsShowOnlyWhereSomeoneWatches() {
+        QFETCH(bool, lua);
+        QTemporaryDir dir;
+        FakeHyprland fake(dir.path());
+        QVERIFY(fake.isListening());
+        // On the screen watched: one hidden by a rule, one by hand, one in the
+        // open. On the other: one hidden by a rule.
+        QMap<QByteArray, Coverable> windows{{"0xa1", {1, true, {}}}, {"0xa2", {1, false, true}},
+                                            {"0xa3", {1, false, {}}}, {"0xb1", {0, true, {}}}};
+        const QByteArray monitors = monitorsJson({"eDP-1", "TAILVIEW-1"});
+        fake.answer = [&](const QByteArray &request) { return answerFor(windows, monitors, request); };
+        Hyprland hyprland(dir.path());
+        CoveredWindows covered(&hyprland);
+        QStringList notes;
+        connect(&covered, &CoveredWindows::note, this, [&](const QString &line) { notes << line; });
+        const QString record = dir.path() + "/tailview-uncovered.json";
+        covered.start(lua);
+        QTRY_COMPARE(fake.listeners(), 1);
+        // No one watches: nothing is asked, whatever happens.
+        fake.tell("openwindow>>a1,1,app,Title");
+        QTest::qWait(50);
+        QVERIFY(fake.requests.isEmpty());
+
+        covered.show({"TAILVIEW-1"});
+        QTRY_VERIFY(!windows["0xa1"].hidden() && !windows["0xa2"].hidden());
+        QTRY_COMPARE(notes.size(), 1);
+        QVERIFY(notes[0].contains("app-0xa1") && notes[0].contains("app-0xa2") && !notes[0].contains("app-0xa3"));
+        QVERIFY(windows["0xb1"].hidden());
+        QVERIFY(!windows["0xa3"].set);
+        QVERIFY(QFile::exists(record));
+
+        // The config hides one again when its title changes.
+        windows["0xa1"].set = true;
+        fake.tell("windowtitlev2>>a1,Another title");
+        QTRY_VERIFY(!windows["0xa1"].hidden());
+        // A title elsewhere asks nothing.
+        QVERIFY(hyprland.waitForIdle(1000));
+        QTest::qWait(50);
+        const qsizetype asked = fake.requests.size();
+        fake.tell("windowtitlev2>>b1,Another title");
+        QTest::qWait(50);
+        QCOMPARE(fake.requests.size(), asked);
+
+        // One comes to the screen, one leaves it, one opens on it.
+        windows["0xb1"].monitor = 1;
+        windows["0xa2"].monitor = 0;
+        windows["0xc1"] = {1, true, {}};
+        fake.tell("openwindow>>c1,7,app,Title");
+        QTRY_VERIFY(!windows["0xb1"].hidden() && !windows["0xc1"].hidden());
+        QVERIFY(windows["0xa2"].hidden());
+
+        // The viewer leaves: each is hidden the way it was before.
+        covered.show({});
+        QVERIFY(hyprland.waitForIdle(1000));
+        for (const char *window : {"0xa1", "0xb1", "0xc1"}) {
+            QVERIFY2(windows[window].hidden(), window);
+            QVERIFY2(!windows[window].set, window);
+        }
+        QCOMPARE(windows["0xa2"].set, std::optional<bool>(true));
+        QVERIFY(!windows["0xa3"].hidden());
+        QVERIFY(!QFile::exists(record));
+    }
+
+    void aHostThatDiedHasItsWindowsHiddenByTheNext() {
+        QTemporaryDir dir;
+        FakeHyprland fake(dir.path());
+        QVERIFY(fake.isListening());
+        QMap<QByteArray, Coverable> windows{{"0xa1", {0, true, {}}}, {"0xa2", {0, false, true}}};
+        const QByteArray monitors = monitorsJson({"eDP-1", "HDMI-A-1"}, {{"HDMI-A-1", "eDP-1"}});
+        fake.answer = [&](const QByteArray &request) { return answerFor(windows, monitors, request); };
+        Hyprland hyprland(dir.path());
+        {
+            // Watching the one that mirrors shows what is on the one mirrored.
+            CoveredWindows died(&hyprland);
+            QSignalSpy noted(&died, &CoveredWindows::note);
+            died.start(true);
+            died.show({"HDMI-A-1"});
+            QTRY_COMPARE(noted.size(), 1);
+            QVERIFY(!windows["0xa1"].hidden() && !windows["0xa2"].hidden());
+        }
+        CoveredWindows covered(&hyprland);
+        covered.start(true);
+        QVERIFY(hyprland.waitForIdle(1000));
+        QVERIFY(windows["0xa1"].hidden() && !windows["0xa1"].set);
+        QCOMPARE(windows["0xa2"].set, std::optional<bool>(true));
+        QVERIFY(!QFile::exists(dir.path() + "/tailview-uncovered.json"));
+    }
+
+    void aViewerLeavingInTheMiddleOfALookHidesThemAll() {
+        QTemporaryDir dir;
+        FakeHyprland fake(dir.path());
+        QMap<QByteArray, Coverable> windows{{"0xa1", {0, true, {}}}};
+        fake.answer = [&](const QByteArray &request) { return answerFor(windows, monitorsJson({"eDP-1"}), request); };
+        Hyprland hyprland(dir.path());
+        // Whichever answer the look is waiting for.
+        for (int answers = 0; answers < 5; ++answers) {
+            CoveredWindows covered(&hyprland);
+            covered.start(true);
+            const qsizetype before = fake.requests.size();
+            covered.show({"eDP-1"});
+            QTRY_VERIFY(fake.requests.size() >= before + std::min(answers, 4));
+            covered.show({});
+            QVERIFY(hyprland.waitForIdle(1000));
+            QVERIFY2(windows["0xa1"].hidden() && !windows["0xa1"].set, qPrintable(QString::number(answers)));
+        }
     }
 
     void theLinkSaysWhatIsWrong() {

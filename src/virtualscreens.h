@@ -45,6 +45,9 @@ public:
     // error is empty unless Hyprland can't be reached.
     void start(std::function<void(const QString &error)> done);
 
+    // Whether this Hyprland takes Lua (0.57 and later), known once started.
+    bool takesLua() const { return m_lua; }
+
     using Made = std::function<void(const QString &output, const QString &error)>;
     // The output's name, once Hyprland has made it and set its mode, or why
     // not. One at a time, and none while another goes: which name is free, and

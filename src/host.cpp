@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "coveredwindows.h"
 #include "desktop.h"
 #include "desktopwatch.h"
 #include "hostserver.h"
@@ -226,6 +227,11 @@ int runHost(const QStringList &arguments) {
                              pointerWatch.lookAgain(kPointerAgainMs);
                      });
     pointerWatch.start();
+    CoveredWindows covered(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
+    QObject::connect(&covered, &CoveredWindows::note, &say);
+    QObject::connect(server.get(), &HostServer::sessionsChanged, &covered,
+                     [&server, &covered] { covered.show(server->watched()); });
+    covered.start(screens.takesLua());
     if (options.tailscale.isEmpty() && TailnetGuard::findTailscale().isEmpty())
         say(QStringLiteral("No tailscale command here: every viewer will be turned away."));
     QObject::connect(&desktop, &Desktop::lost, qApp, [] {
@@ -255,6 +261,8 @@ int runHost(const QStringList &arguments) {
         say(QStringLiteral("Viewers' keys go to the desktop past any key remapper here (%1).").arg(noKeyboard));
     const int status = QCoreApplication::exec();
     server.reset();
+    covered.show({});
+    watchedHyprland.waitForIdle(kHyprlandLimitMs);
     waitFor(kHyprlandLimitMs, [&screens](std::function<void()> finished) { screens.removeAll(finished); });
     return status;
 }

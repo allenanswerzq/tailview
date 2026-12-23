@@ -106,6 +106,8 @@ public:
     quint16 port() const;
     QString name() const { return m_options.name; }
     int sessionCount() const { return int(m_sessions.size()); }
+    // The displays viewers watch, each once.
+    QStringList watched() const;
     // Where the desktop has its pointer, and each of its screens. False when
     // it is too early to say whether a viewer has to hear of it.
     bool pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens);

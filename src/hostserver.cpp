@@ -536,6 +536,15 @@ void HostServer::removeSession(HostSession *session) {
     emit sessionsChanged(sessionCount());
 }
 
+QStringList HostServer::watched() const {
+    QStringList displays;
+    for (const HostSession *session : m_sessions) {
+        if (!displays.contains(session->display()))
+            displays.append(session->display());
+    }
+    return displays;
+}
+
 bool HostServer::pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens) {
     bool sure = true;
     for (HostSession *session : std::as_const(m_sessions))
