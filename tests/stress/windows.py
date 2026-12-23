@@ -204,8 +204,12 @@ class Windows(stress.Stress):
         time.sleep(0.2)
 
     def rehome_view(self, home):
-        if self.latest()["workspace"] != home:
-            self.note("view_away")
+        """There and back again should end where it began."""
+        now = self.latest()["workspace"]
+        if now != home:
+            self.missed.append({"kind": "back to the workspace", "at": round(time.time() - self.began, 1),
+                                "began_on": home, "ended_on": now})
+            self.note("view_away", began_on=home, ended_on=now)
             self.agent.call("focus_window", address=self.windows["sink"]["address"])
             time.sleep(0.3)
 
