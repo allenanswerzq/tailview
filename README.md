@@ -32,7 +32,7 @@ Then `systemctl --user enable --now tailview-host`.
 
 The host listens on port 7450. For each request it asks `tailscale whois` who is calling, and answers only devices of the account its own computer is signed in to; anyone else, including the local network, gets a 403 saying why. The answer is kept for ten minutes, so a device removed from the account is turned away within ten minutes. `tailview host --help` lists its options: another port, one address to listen on, the name viewers see, and which GPU encodes.
 
-A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API, and the `tailscale` command.
+A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API, and the `tailscale` command. With several GPUs, it encodes on the one the desktop draws on, or on the first other one that can; `--render-node` names one instead.
 
 Viewers' keys are typed on a keyboard the host makes in the kernel, through `/dev/uinput`, so a key remapper on the host, such as Kanata or keyd, maps them as it maps the host's own keys. Most systems let only root make one. This udev rule, in `/etc/udev/rules.d/70-tailview-uinput.rules`, lets the person at the screen make one too, as Steam's rule does for game controllers:
 

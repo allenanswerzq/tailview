@@ -4,6 +4,7 @@
 #include <chrono>
 #include <vector>
 
+#include "gpus.h"
 #include "remotepicture.h"
 
 extern "C" {
@@ -23,36 +24,46 @@ AVPixelFormat pickHardware(AVCodecContext *, const AVPixelFormat *formats) {
     return formats[0];
 }
 
-} // namespace
-
-PicturePointer VideoDecoder::gpuPicture() {
+// The GPU at this render node, ready to decode, when it decodes all of these.
+AVBufferRef *openGpu(const QString &node, std::initializer_list<VideoCodec> codecs) {
     AVBufferRef *device = nullptr;
-    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0) < 0)
+    if (node.isEmpty()
+        || av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.toUtf8().constData(), nullptr, 0) < 0)
         return nullptr;
     const auto *context = reinterpret_cast<const AVHWDeviceContext *>(device->data);
     VADisplay display = static_cast<const AVVAAPIDeviceContext *>(context->hwctx)->display;
-    const auto decodes = [display](VAProfile profile) {
+    const auto decodes = [display](VideoCodec codec) {
+        const VAProfile profile = codec == VideoCodec::H265 ? VAProfileHEVCMain : VAProfileH264High;
         std::vector<VAEntrypoint> ways(size_t(vaMaxNumEntrypoints(display)));
         int count = 0;
         return vaQueryConfigEntrypoints(display, profile, ways.data(), &count) == VA_STATUS_SUCCESS
             && std::find(ways.begin(), ways.begin() + count, VAEntrypointVLD) != ways.begin() + count;
     };
+    if (!std::all_of(codecs.begin(), codecs.end(), decodes))
+        av_buffer_unref(&device);
+    return device;
+}
+
+} // namespace
+
+PicturePointer VideoDecoder::gpuPicture() {
+    AVBufferRef *device = openGpu(gpus::desktop(), {VideoCodec::H264, VideoCodec::H265});
+    if (!device)
+        return nullptr;
     PicturePointer picture;
-    if (decodes(VAProfileH264High) && decodes(VAProfileHEVCMain)) {
-        AVBufferRef *pool = av_hwframe_ctx_alloc(device);
-        AVFrame *frame = av_frame_alloc();
-        if (pool && frame) {
-            auto *frames = reinterpret_cast<AVHWFramesContext *>(pool->data);
-            frames->format = AV_PIX_FMT_VAAPI;
-            frames->sw_format = AV_PIX_FMT_NV12;
-            frames->width = 1280;
-            frames->height = 720;
-            if (av_hwframe_ctx_init(pool) == 0 && av_hwframe_get_buffer(pool, frame, 0) == 0)
-                picture = std::make_shared<Picture>(frame);
-        }
-        av_frame_free(&frame);
-        av_buffer_unref(&pool);
+    AVBufferRef *pool = av_hwframe_ctx_alloc(device);
+    AVFrame *frame = av_frame_alloc();
+    if (pool && frame) {
+        auto *frames = reinterpret_cast<AVHWFramesContext *>(pool->data);
+        frames->format = AV_PIX_FMT_VAAPI;
+        frames->sw_format = AV_PIX_FMT_NV12;
+        frames->width = 1280;
+        frames->height = 720;
+        if (av_hwframe_ctx_init(pool) == 0 && av_hwframe_get_buffer(pool, frame, 0) == 0)
+            picture = std::make_shared<Picture>(frame);
     }
+    av_frame_free(&frame);
+    av_buffer_unref(&pool);
     av_buffer_unref(&device);
     return picture;
 }
@@ -138,14 +149,18 @@ bool VideoDecoder::open(VideoCodec codec, bool hardware) {
         return false;
     m_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     m_context->flags2 |= AV_CODEC_FLAG2_FAST;
-    bool usingHardware = false;
-    if (hardware && av_hwdevice_ctx_create(&m_device, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0) == 0) {
+    if (hardware) {
+        for (const QString &gpu : gpus::all())
+            if ((m_device = openGpu(gpu, {codec})))
+                break;
+    }
+    const bool usingHardware = m_device;
+    if (usingHardware) {
         m_context->hw_device_ctx = av_buffer_ref(m_device);
         m_context->get_format = pickHardware;
         m_context->thread_count = 1;
         // The pictures on their way to the screen, and those still on it.
         m_context->extra_hw_frames = 4;
-        usingHardware = true;
     } else {
         // Slice threads add no delay; frame threads would hold frames back.
         m_context->thread_type = FF_THREAD_SLICE;

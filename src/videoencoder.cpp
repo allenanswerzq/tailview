@@ -1,7 +1,5 @@
 #include "videoencoder.h"
 
-#include <QDir>
-
 #include <algorithm>
 #include <cmath>
 
@@ -58,11 +56,6 @@ int64_t VideoEncoder::defaultBitrate(VideoCodec codec, QSize size, int fps) {
     const double pixelsPerSecond = double(size.width()) * size.height() * std::clamp(fps, 1, 60);
     const double bitsPerPixel = codec == VideoCodec::H265 ? 0.045 : 0.07;
     return std::clamp<int64_t>(int64_t(pixelsPerSecond * bitsPerPixel), 3'000'000, 40'000'000);
-}
-
-QString VideoEncoder::defaultRenderNode() {
-    const QStringList nodes = QDir("/dev/dri").entryList({"renderD*"}, QDir::System, QDir::Name);
-    return nodes.isEmpty() ? QString() : "/dev/dri/" + nodes.first();
 }
 
 QStringList VideoEncoder::hardwareCodecs(const QString &renderNode) {

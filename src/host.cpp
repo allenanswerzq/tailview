@@ -19,6 +19,7 @@
 #include "coveredwindows.h"
 #include "desktop.h"
 #include "desktopwatch.h"
+#include "gpus.h"
 #include "hostserver.h"
 #include "hyprland.h"
 #include "kernelkeyboard.h"
@@ -112,7 +113,7 @@ int runHost(const QStringList &arguments) {
                                         QStringLiteral("What viewers call this computer (its host name)."),
                                         QStringLiteral("name"));
     const QCommandLineOption renderNodeOption(QStringLiteral("render-node"),
-                                              QStringLiteral("The GPU to encode on, like /dev/dri/renderD128."),
+                                              QStringLiteral("The GPU to encode on, like /dev/dri/renderD128 (the first that can, from the desktop's own)."),
                                               QStringLiteral("path"));
     const QCommandLineOption localOption(QStringLiteral("allow-local"),
                                          QStringLiteral("Lets this computer's own loopback watch too, for tests."));
@@ -127,17 +128,25 @@ int runHost(const QStringList &arguments) {
         say(error);
         return 1;
     }
-    const QString renderNode =
-        parser.isSet(renderNodeOption) ? parser.value(renderNodeOption) : VideoEncoder::defaultRenderNode();
-    if (renderNode.isEmpty()) {
+    const QStringList gpusHere =
+        parser.isSet(renderNodeOption) ? QStringList(parser.value(renderNodeOption)) : gpus::all();
+    if (gpusHere.isEmpty()) {
         say(QStringLiteral("There is no GPU here to encode video on."));
         return 1;
     }
-    const QStringList codecs = VideoEncoder::hardwareCodecs(renderNode);
-    if (codecs.isEmpty()) {
-        say(QStringLiteral("The GPU at %1 can't encode H.265 or H.264 (VA-API).").arg(renderNode));
-        return 1;
+    // The first that encodes: not every GPU does.
+    QString renderNode;
+    QStringList codecs;
+    for (const QString &gpu : gpusHere) {
+        codecs = VideoEncoder::hardwareCodecs(gpu);
+        if (!codecs.isEmpty()) {
+            renderNode = gpu;
+            break;
+        }
+        say(QStringLiteral("The GPU at %1 can't encode H.265 or H.264 (VA-API).").arg(gpu));
     }
+    if (codecs.isEmpty())
+        return 1;
 
     HostServer::Options options;
     bool portOk = false;

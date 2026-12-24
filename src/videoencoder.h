@@ -66,8 +66,6 @@ public:
     // The largest picture VA-API encodes in codec on this render node, as
     // its driver says; empty when it doesn't say.
     static QSize hardwareLimit(const QString &renderNode, VideoCodec codec);
-    // The first render node, like /dev/dri/renderD128, or empty.
-    static QString defaultRenderNode();
 
 private:
     bool openCodec(const char *name, const Settings &settings, AVBufferRef *frames, QString *error);
