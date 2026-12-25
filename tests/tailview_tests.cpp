@@ -12,6 +12,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <QTcpServer>
@@ -27,6 +28,7 @@
 #include <optional>
 #include <thread>
 
+#include "adb.h"
 #include "backend.h"
 #include "connection.h"
 #include "coveredwindows.h"
@@ -35,6 +37,7 @@
 #include "hyprland.h"
 #include "inputpacer.h"
 #include "linkwatch.h"
+#include "phonesession.h"
 #include "pointerwatch.h"
 #include "protocol.h"
 #include "remoteinput.h"
@@ -42,6 +45,7 @@
 #include "rtcsession.h"
 #include "rtp.h"
 #include "screenspec.h"
+#include "scrcpy.h"
 #include "transportfeedback.h"
 #include "videodecoder.h"
 #include "videoencoder.h"
@@ -508,6 +512,142 @@ QString fakeTailscale(const QString &directory) {
     QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return command;
 }
+
+QByteArray bigEndian(quint64 value, int size) {
+    QByteArray out(size, '\0');
+    for (int i = 0; i < size; ++i)
+        out[size - 1 - i] = char(value >> (8 * i));
+    return out;
+}
+
+// What the server on a phone sends on connecting, and one of its packets.
+QByteArray phoneHello(QSize size) {
+    return QByteArray(1, '\0') + QByteArray("A phone").leftJustified(64, '\0') + "h264" + bigEndian(1ull << 63, 4 + 4).left(4)
+           + bigEndian(quint64(size.width()), 4) + bigEndian(quint64(size.height()), 4);
+}
+QByteArray phonePacket(const QByteArray &data, quint64 ptsUs, bool keyframe, bool config = false) {
+    const quint64 head = config ? 1ull << 62 : ptsUs | (keyframe ? 1ull << 61 : 0);
+    return bigEndian(head, 8) + bigEndian(quint64(data.size()), 4) + data;
+}
+
+// The adb server with one phone behind it, which shows a picture once a
+// viewer has put scrcpy's server on it. The phone listens on port, and takes
+// the code 123456 on pairingPort. The adb command only writes down what it is
+// asked to do.
+class FakeAdb : public QObject {
+public:
+    explicit FakeAdb(const QString &directory) : commands(directory + "/commands") {
+        server.listen(QHostAddress::LocalHost);
+        phone.listen(QHostAddress::LocalHost);
+        pairing.listen(QHostAddress::LocalHost);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            QTcpSocket *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, this, [this, socket] { read(socket); });
+            connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
+                if (video == socket)
+                    video = nullptr;
+                socket->deleteLater();
+            });
+        });
+        QDir().mkpath(directory + "/bin");
+        write(directory + "/bin/adb", "#!/bin/sh\necho \"$@\" >> '" + commands.toUtf8() + "'\n");
+        QFile::setPermissions(directory + "/bin/adb", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PATH", directory.toUtf8() + "/bin:" + path);
+        qputenv("ANDROID_ADB_SERVER_PORT", QByteArray::number(server.serverPort()));
+    }
+    ~FakeAdb() override {
+        qputenv("PATH", path);
+        qunsetenv("ANDROID_ADB_SERVER_PORT");
+    }
+
+    QByteArray serial() const { return "127.0.0.1:" + QByteArray::number(phone.serverPort()); }
+
+    const QByteArray path = qgetenv("PATH");
+    const QString commands;
+    QTcpServer server, phone, pairing;
+    bool paired = true;
+    QByteArray picture;
+    // What was sent to the phone, and which services it was asked for.
+    QByteArray pushed, control;
+    QList<QByteArray> services;
+    QPointer<QTcpSocket> video;
+
+private:
+    static QByteArray framed(const QByteArray &text) {
+        return QByteArray::number(text.size(), 16).rightJustified(4, '0') + text;
+    }
+    void answer(QTcpSocket *socket, const char *status, const QByteArray &text) {
+        socket->write(status + framed(text));
+        socket->disconnectFromHost();
+    }
+
+    void read(QTcpSocket *socket) {
+        while (socket->bytesAvailable() > 0) {
+            const QByteArray service = socket->property("service").toByteArray();
+            if (!service.isEmpty()) {
+                serve(socket, service, socket->readAll());
+                return;
+            }
+            const int length = socket->peek(4).toInt(nullptr, 16);
+            if (socket->bytesAvailable() < 4 + length)
+                return;
+            socket->skip(4);
+            ask(socket, socket->read(length));
+        }
+    }
+
+    void ask(QTcpSocket *socket, const QByteArray &request) {
+        if (request.startsWith("host:connect:")) {
+            const QByteArray whom = request.mid(13);
+            answer(socket, "OKAY", whom != serial() ? "failed to connect to '" + whom + "': Connection refused"
+                                   : paired         ? "connected to " + whom
+                                                    : "failed to connect to " + whom);
+        } else if (request.startsWith("host:pair:")) {
+            paired = request == "host:pair:123456:127.0.0.1:" + QByteArray::number(pairing.serverPort()) || paired;
+            if (paired)
+                answer(socket, "OKAY", "Successfully paired to a phone");
+            else
+                answer(socket, "FAIL", "Failed: Wrong password or connection was dropped.");
+        } else if (request.startsWith("host:transport:")) {
+            socket->write("OKAY");
+        } else if (request.startsWith("host:")) {
+            answer(socket, "OKAY", "done");
+        } else {
+            services << request;
+            // The server there takes a moment to listen.
+            if (request.startsWith("localabstract:") && !std::exchange(m_listening, true)) {
+                answer(socket, "FAIL", "closed");
+                return;
+            }
+            socket->write("OKAY");
+            socket->setProperty("service", request);
+            if (request.startsWith("localabstract:") && !video) {
+                video = socket;
+                socket->write(phoneHello(QSize(320, 240)) + phonePacket(picture, 1000, true));
+            } else if (request.startsWith("exec:head")) {
+                pushed.clear();
+            }
+        }
+    }
+
+    void serve(QTcpSocket *socket, const QByteArray &service, const QByteArray &data) {
+        if (service.startsWith("exec:head")) {
+            pushed += data;
+            if (pushed.size() == service.split(' ').value(2).toInt()) {
+                socket->write("done\n");
+                socket->disconnectFromHost();
+            }
+        } else if (service.startsWith("localabstract:")) {
+            control += data;
+        } else if (service.startsWith("exec:while")) {
+            for (const QByteArray &line : data.split('\n'))
+                if (!line.isEmpty())
+                    socket->write(line.split(' ').first() + (line.contains(' ') ? " mWakefulness=Awake\n" : "\n"));
+        }
+    }
+
+    bool m_listening = false;
+};
 
 // QTest types into widgets only; a QML window gets the keys one at a time.
 void type(QWindow *window, const char *text) {
@@ -1232,6 +1372,9 @@ private slots:
         QVERIFY(!Backend::hostUrl("").isValid());
         QVERIFY(!Backend::hostUrl("two words").isValid());
         QVERIFY(!Backend::hostUrl("https://box").isValid());
+        // An Android device's port is looked for.
+        QCOMPARE(Backend::hostUrl("adb://phone"), QUrl("adb://phone"));
+        QCOMPARE(Backend::hostUrl("adb://100.64.0.9:41859"), QUrl("adb://100.64.0.9:41859"));
     }
 
     void onlyThisAccountsDevicesGetIn() {
@@ -2118,6 +2261,189 @@ private slots:
         QCOMPARE(sent.last(), protocol::pointerButton(false, 0, 0.0, 0.25, 0, 0).left(7));
     }
 
+
+    void adbsAnswersAreRead() {
+        QCOMPARE(adb::readAnswer("000cconnected to").text, QByteArray("connected to"));
+        QVERIFY(adb::readAnswer("0000").ok());
+        const adb::Answer no = adb::readAnswer("FAIL0010device not found");
+        QCOMPARE(no.error, QString("device not found"));
+        QVERIFY(no.text.isEmpty());
+    }
+
+    void aPhonesStreamBecomesFrames() {
+        const QByteArray stream = phoneHello(QSize(1080, 2400)) + phonePacket("setup", 0, false, true)
+                                  + phonePacket("first", 100000, true) + phonePacket("second", 200000, false)
+                                  // It turned on its side.
+                                  + bigEndian(1ull << 63, 8).left(4) + bigEndian(2400, 4) + bigEndian(1080, 4)
+                                  + phonePacket("setup2", 0, false, true) + phonePacket("third", 300000, true);
+        // However the network cuts it up.
+        for (const qsizetype piece : {qsizetype(1), qsizetype(7), stream.size()}) {
+            scrcpy::VideoReader reader;
+            QList<QSize> sizes;
+            QList<EncodedFrame> frames;
+            reader.onSize = [&](const QSize &size) { sizes << size; };
+            reader.onFrame = [&](EncodedFrame &&frame) { frames << std::move(frame); };
+            for (qsizetype at = 0; at < stream.size(); at += piece)
+                reader.read(stream.mid(at, piece), 5);
+            QVERIFY(!reader.failed());
+            QCOMPARE(sizes, (QList<QSize>{QSize(1080, 2400), QSize(2400, 1080)}));
+            QCOMPARE(frames.size(), 3);
+            QCOMPARE(bytes(frames[0].data), QByteArray("setupfirst"));
+            QVERIFY(frames[0].keyframe);
+            QCOMPARE(frames[0].timestamp, 9000u);
+            QCOMPARE(bytes(frames[1].data), QByteArray("second"));
+            QVERIFY(!frames[1].keyframe);
+            QCOMPARE(bytes(frames[2].data), QByteArray("setup2third"));
+        }
+        // An encoder that gave up says so where the codec goes.
+        scrcpy::VideoReader reader;
+        reader.read(QByteArray(1 + 64 + 3, '\0') + '\1', 0);
+        QVERIFY(reader.failed());
+    }
+
+    void aPhoneIsToldWhatTheViewerDoes() {
+        const QSize video(1000, 2000);
+        scrcpy::Input input;
+        const auto says = [&](const QByteArray &message) { return input.translate(*protocol::parse(message), video).toHex(' '); };
+        const QByteArray middle = "00 00 01 f4 00 00 03 e8 03 e8 07 d0";
+        const QByteArray finger = "ff ff ff ff ff ff ff fe ";
+        const QByteArray noButtons = " 00 00 00 00 00 00 00 00";
+        // A pointer that isn't pressed is no finger.
+        QCOMPARE(says(protocol::pointerMove(0.50001, 0.50001, 0, 1)), QByteArray());
+        QCOMPARE(says(protocol::pointerButton(true, 0, 0.50001, 0.50001, 0, 2)), "02 00 " + finger + middle + " ff ff" + noButtons);
+        QCOMPARE(says(protocol::pointerMove(0.50001, 0.50001, 0, 3)), "02 02 " + finger + middle + " ff ff" + noButtons);
+        QCOMPARE(says(protocol::pointerButton(false, 0, 0.50001, 0.50001, 0, 4)), "02 01 " + finger + middle + " 00 00" + noButtons);
+        // Back, and home.
+        QCOMPARE(says(protocol::pointerButton(true, 2, 0.5, 0.5, 0, 5)), QByteArray("04 00"));
+        QCOMPARE(says(protocol::pointerButton(false, 1, 0.5, 0.5, 0, 6)), QByteArray("00 01 00 00 00 03 00 00 00 00 00 00 00 00"));
+        // A notch down is one down there, a sixteenth of what fits.
+        QCOMPARE(says(protocol::wheel(0.50001, 0.50001, 0, 50, 0, true)), "03 " + middle + " 00 00 f8 00 00 00 00 00");
+        // Shift and A as a keyboard says them, a key held only once.
+        QCOMPARE(says(protocol::key(true, "ShiftLeft", 1)), QByteArray("0d 00 01 00 08 02 00 00 00 00 00 00 00"));
+        QCOMPARE(says(protocol::key(true, "KeyA", 1)), QByteArray("0d 00 01 00 08 02 00 04 00 00 00 00 00"));
+        QCOMPARE(says(protocol::key(true, "KeyA", 1, true)), QByteArray());
+        QCOMPARE(says(protocol::key(false, "ShiftLeft", 0)), QByteArray("0d 00 01 00 08 00 00 04 00 00 00 00 00"));
+        QCOMPARE(says(protocol::key(false, "KeyA", 0)), QByteArray("0d 00 01 00 08 00 00 00 00 00 00 00 00"));
+        // With Control a second finger mirrors the first.
+        says(protocol::key(true, "ControlLeft", 2));
+        const QByteArray two = says(protocol::pointerButton(true, 0, 0.25, 0.25, 2, 7));
+        QCOMPARE(two.count("02 00 ff ff ff ff ff ff ff fe"), 1);
+        QCOMPARE(two.count("02 00 ff ff ff ff ff ff ff fd"), 1);
+
+        // Every key a viewer sends is on that keyboard, in a place of its own.
+        QSet<uint8_t> places;
+        for (const quint32 key : protocol::evdevCodes()) {
+            const uint8_t place = scrcpy::keyUsage(protocol::domCode(key));
+            QVERIFY2(place, protocol::domCode(key).constData());
+            QVERIFY2(!places.contains(place), protocol::domCode(key).constData());
+            places << place;
+        }
+    }
+
+    void phonesOnTheTailnetAreListed() {
+        QTemporaryDir dir;
+        FakeAdb adb(dir.path());
+        const QString tailscale = dir.filePath("tailscale");
+        QVERIFY(write(tailscale, R"(#!/bin/sh
+echo '{"Peer": {"a": {"DNSName": "phone.tail.ts.net.", "OS": "android", "Online": true, "TailscaleIPs": ["100.64.0.9"]},
+                "b": {"DNSName": "old-phone.tail.ts.net.", "OS": "android", "Online": false, "TailscaleIPs": ["100.64.0.8"]}}}'
+)"));
+        QFile::setPermissions(tailscale, QFile::ReadOwner | QFile::ExeOwner);
+        Backend backend(dir.filePath("hosts.conf"), tailscale);
+        HostModel *model = backend.hosts();
+        QTRY_COMPARE(model->count(), 2);
+        QTRY_VERIFY(!backend.searching());
+        QCOMPARE(model->data(model->index(0), HostModel::HostNameRole).toString(), QString("phone"));
+        QCOMPARE(model->data(model->index(0), HostModel::HostUrlRole).toString(), QString("adb://100.64.0.9"));
+        QVERIFY(model->data(model->index(0), HostModel::AndroidRole).toBool());
+        // Its own screen comes first, then one made for the viewer.
+        QVERIFY(!model->data(model->index(0), HostModel::MadeScreenRole).toBool());
+        QVERIFY(model->data(model->index(1), HostModel::MadeScreenRole).toBool());
+
+        // Without adb it says what is missing.
+        qputenv("PATH", "/nowhere");
+        backend.refresh();
+        QTRY_COMPARE(model->count(), 1);
+        QVERIFY(!model->data(model->index(0), HostModel::ReachableRole).toBool());
+        QVERIFY(!model->data(model->index(0), HostModel::ErrorRole).toString().isEmpty());
+    }
+
+    void aPhoneIsPairedWatchedAndWorked() {
+        QTemporaryDir dir;
+        FakeAdb adb(dir.path());
+        adb.paired = false;
+        VideoEncoder encoder;
+        VideoEncoder::Settings settings;
+        settings.codec = VideoCodec::H264;
+        QString error;
+        QVERIFY2(encoder.openSoftware(settings, QSize(320, 240), &error), qPrintable(error));
+        const QByteArray pixels(320 * 240 * 4, char(0x80));
+        std::vector<uint8_t> encoded;
+        QVERIFY(encoder.encode(reinterpret_cast<const uint8_t *>(pixels.constData()), 320 * 4, true, 0, encoded));
+        adb.picture = bytes(encoded);
+
+        VideoDecoder decoder;
+        const QString kept = dir.filePath("hosts.conf");
+        PhoneSession session(kept, &decoder);
+        QSignalSpy needed(&session, &PhoneSession::setupNeeded);
+        QSignalSpy ended(&session, &Session::ended);
+        Session::Options options;
+        options.display = "screen";
+        options.fps = 60;
+        options.maxSize = QSize(1000, 800);
+        const QUrl url("adb://127.0.0.1");
+
+        // It doesn't know this computer, so its owner is asked for the code.
+        session.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(needed.count(), 1, 20000);
+        QCOMPARE(needed.takeFirst().value(0).value<PhoneFinder::Trouble>(), PhoneFinder::Trouble::Unpaired);
+        QCOMPARE(session.state(), Session::State::Idle);
+        session.introduce("654321", false);
+        session.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(needed.count(), 1, 20000);
+        QCOMPARE(needed.takeFirst().value(0).value<PhoneFinder::Trouble>(), PhoneFinder::Trouble::WrongCode);
+
+        session.introduce("123456", false);
+        session.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(session.state(), Session::State::Streaming, 20000);
+        QVERIFY(needed.isEmpty() && ended.isEmpty());
+        QCOMPARE(decoder.stats().size, QSize(320, 240));
+        // What it runs there is scrcpy's server, asked for no more than fits.
+        QFile server(":/scrcpy-server");
+        QVERIFY(server.open(QIODevice::ReadOnly));
+        QCOMPARE(adb.pushed, server.readAll());
+        const auto run = std::find_if(adb.services.cbegin(), adb.services.cend(),
+                                      [](const QByteArray &service) { return service.startsWith("shell:"); });
+        QVERIFY(run != adb.services.cend());
+        QVERIFY(run->contains(" max_size=1000 ") || run->endsWith(" max_size=1000"));
+        QVERIFY(!run->contains("new_display"));
+
+        // The keyboard is plugged in, and a tap gets there.
+        QTRY_VERIFY(adb.control.contains("Tailview"));
+        adb.control.clear();
+        QVERIFY(session.sendInput(protocol::pointerButton(true, 0, 0.5, 0.5, 0, 1)));
+        QTRY_VERIFY(adb.control.startsWith(QByteArray("\2\0", 2)));
+        // It answers, so the link is watched.
+        QTRY_VERIFY(session.watch().active());
+
+        // The connection drops, and the session comes back by itself, straight
+        // to the port that worked.
+        QTest::qWait(50);
+        QVERIFY(adb.video);
+        adb.video->abort();
+        QTRY_COMPARE(session.state(), Session::State::Reconnecting);
+        QTRY_COMPARE_WITH_TIMEOUT(session.state(), Session::State::Streaming, 10000);
+        QCOMPARE(QSettings(kept, QSettings::IniFormat).value("phones/127.0.0.1/port").toInt(), int(adb.phone.serverPort()));
+
+        // adb wasn't connected to it before, so it isn't after.
+        session.stop();
+        QCOMPARE(session.state(), Session::State::Idle);
+        const auto commands = [&adb] {
+            QFile file(adb.commands);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        QTRY_COMPARE(commands(), "disconnect " + adb.serial() + "\n");
+    }
 
     void themeFallsBack() {
         QTemporaryDir dir;

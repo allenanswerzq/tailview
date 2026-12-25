@@ -13,8 +13,11 @@
 #include <algorithm>
 #include <cmath>
 
+#include "adb.h"
+#include "connection.h"
 #include "heap.h"
 #include "log.h"
+#include "phonesession.h"
 #include "remotepicture.h"
 #include "videodecoder.h"
 
@@ -53,20 +56,37 @@ Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject 
       m_tailscale(tailscale),
       m_network(new QNetworkAccessManager(this)),
       m_decoder(new VideoDecoder(this)),
-      m_connection(new Connection(m_network, m_decoder, this)) {
+      m_computer(new Connection(m_network, m_decoder, this)),
+      m_phone(new PhoneSession(settingsFile, m_decoder, this)),
+      m_connection(m_computer) {
     m_clock.start();
     m_statsTimer.setInterval(1000);
     connect(&m_statsTimer, &QTimer::timeout, this, &Backend::updateStats);
-    connect(m_connection, &Connection::stateChanged, this, [this] {
-        const Connection::State state = m_connection->state();
-        if (state == Connection::State::Streaming && !m_statsTimer.isActive()) {
+    follow(m_computer);
+    follow(m_phone);
+    connect(m_phone, &PhoneSession::setupNeeded, this, [this](PhoneFinder::Trouble trouble) {
+        switch (trouble) {
+        case PhoneFinder::Trouble::Unpaired: emit phoneSetupNeeded(QStringLiteral("unpaired")); break;
+        case PhoneFinder::Trouble::Asking: emit phoneSetupNeeded(QStringLiteral("asking")); break;
+        case PhoneFinder::Trouble::WrongCode: emit phoneSetupNeeded(QStringLiteral("wrongCode")); break;
+        default: emit phoneSetupNeeded(QStringLiteral("closed")); break;
+        }
+    });
+    loadManualHosts();
+    refresh();
+}
+
+void Backend::follow(Session *session) {
+    connect(session, &Session::stateChanged, this, [this] {
+        const Session::State state = m_connection->state();
+        if (state == Session::State::Streaming && !m_statsTimer.isActive()) {
             m_lastStatsMs = -1;
             m_statsTimer.start();
             updateStats();
-        } else if (state != Connection::State::Streaming) {
+        } else if (state != Session::State::Streaming) {
             m_statsTimer.stop();
         }
-        if (state == Connection::State::Idle) {
+        if (state == Session::State::Idle) {
             // The next session starts on a black screen, not this one's
             // last picture.
             m_decoder->rest();
@@ -79,35 +99,34 @@ Backend::Backend(const QString &settingsFile, const QString &tailscale, QObject 
         }
         emit stateChanged();
     });
-    connect(m_connection, &Connection::ended, this, [this](const QString &reason) {
+    connect(session, &Session::ended, this, [this](const QString &reason) {
         setMessage(reason);
         refresh();
     });
-    connect(m_connection, &Connection::cursorShapeChanged, this, [this](const QString &name) {
+    connect(session, &Session::cursorShapeChanged, this, [this](const QString &name) {
         m_cursorName = name;
         emit cursorChanged();
     });
-    connect(m_connection, &Connection::pointerMoved, this, &Backend::pointerMoved);
-    connect(m_connection, &Connection::cursorEmbeddedChanged, this, [this](bool embedded) {
+    connect(session, &Session::pointerMoved, this, &Backend::pointerMoved);
+    connect(session, &Session::cursorEmbeddedChanged, this, [this](bool embedded) {
         m_cursorEmbedded = embedded;
         emit cursorChanged();
     });
-    connect(m_connection, &Connection::linkChanged, this, &Backend::linkChanged);
-    loadManualHosts();
-    refresh();
+    connect(session, &Session::linkChanged, this, &Backend::linkChanged);
 }
 
 Backend::~Backend() {
-    // Before the network it says goodbye over.
-    delete m_connection;
+    // Before the network and the decoder they use.
+    delete m_computer;
+    delete m_phone;
 }
 
 QString Backend::state() const {
     switch (m_connection->state()) {
-    case Connection::State::Idle: return QStringLiteral("idle");
-    case Connection::State::Starting: return QStringLiteral("starting");
-    case Connection::State::Streaming: return QStringLiteral("streaming");
-    case Connection::State::Reconnecting: return QStringLiteral("reconnecting");
+    case Session::State::Idle: return QStringLiteral("idle");
+    case Session::State::Starting: return QStringLiteral("starting");
+    case Session::State::Streaming: return QStringLiteral("streaming");
+    case Session::State::Reconnecting: return QStringLiteral("reconnecting");
     }
     return QStringLiteral("idle");
 }
@@ -132,9 +151,9 @@ QUrl Backend::hostUrl(const QString &address) {
     if (!text.contains("://"))
         text.prepend("http://");
     QUrl url(text, QUrl::StrictMode);
-    if (!url.isValid() || url.host().isEmpty() || url.scheme() != "http")
+    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "http" && url.scheme() != "adb"))
         return {};
-    if (url.port() < 0)
+    if (url.port() < 0 && url.scheme() == "http")
         url.setPort(kHostPort);
     url.setPath({});
     url.setQuery(QString());
@@ -224,9 +243,13 @@ void Backend::readTailnet(const QByteArray &json) {
             continue;
         QString name = peer.value("DNSName").toString().section('.', 0, 0);
         QUrl url;
-        url.setScheme("http");
         url.setHost(address);
-        url.setPort(kHostPort);
+        if (peer.value("OS").toString() == QLatin1String("android")) {
+            url.setScheme("adb");
+        } else {
+            url.setScheme("http");
+            url.setPort(kHostPort);
+        }
         online.insert(url);
         if (HostEntry *host = entry(url)) {
             if (!host->manual)
@@ -250,6 +273,16 @@ void Backend::probe(const QUrl &url) {
     HostEntry *host = entry(url);
     if (!host)
         return;
+    if (host->android()) {
+        // Asking a phone anything takes its owner, so it is asked once
+        // someone wants to watch it.
+        host->pending = false;
+        const bool can = adb::installed();
+        host->displays = can ? QJsonArray{QJsonObject{{"id", "screen"}, {"name", tr("Android screen")}}} : QJsonArray();
+        host->screens = can;
+        host->error = can ? QString() : tr("Install Android's adb on this computer to watch it.");
+        return;
+    }
     host->pending = true;
     hostapi::get(m_network, url, "/api/status", kProbeTimeoutMs, this,
                  [this, url](const hostapi::Reply &reply) { probed(url, reply); });
@@ -315,25 +348,41 @@ void Backend::connectTo(int row, const QVariantMap &viewer) {
         updateSearching();
         return;
     }
-    Connection::Options options;
+    m_current.url = host.url;
+    m_current.hostName = host.name;
+    m_current.hostHasH265 = host.codecs.isEmpty() || host.codecs.contains("H265");
+    m_current.madeScreen = at.made;
     if (at.made) {
-        options.screen = screenFor(viewer);
-        if (!options.screen.isValid())
-            return;
         m_current.displayId.clear();
         m_current.displayName = tr("A screen of its own");
     } else {
         const QJsonObject display = host.displays[at.display].toObject();
         m_current.displayId = display.value("id").toString();
         m_current.displayName = display.value("name").toString(m_current.displayId);
+    }
+    // What was said of the device picked before doesn't go for this one.
+    m_phone->introduce({}, false);
+    watch(viewer);
+}
+
+void Backend::setUpPhone(const QString &code, bool keepOpen, const QVariantMap &viewer) {
+    if (!android())
+        return;
+    m_phone->introduce(code, keepOpen);
+    watch(viewer);
+}
+
+void Backend::watch(const QVariantMap &viewer) {
+    Session::Options options;
+    if (m_current.madeScreen) {
+        options.screen = screenFor(viewer);
+        if (!options.screen.isValid())
+            return;
+    } else {
         // As many pixels as the viewer's screen has, and no more: a bigger
         // picture costs bandwidth and decoding for detail that can't be shown.
         options.maxSize = QSize(viewer.value("screenWidth").toInt(), viewer.value("screenHeight").toInt());
     }
-    m_current.url = host.url;
-    m_current.hostName = host.name;
-    m_current.hostHasH265 = host.codecs.isEmpty() || host.codecs.contains("H265");
-    m_current.madeScreen = at.made;
     setMessage({});
     m_lastSummaryMs = -1;
 
@@ -342,6 +391,8 @@ void Backend::connectTo(int row, const QVariantMap &viewer) {
     // As many pictures a second as the viewer's screen shows.
     if (const double rate = viewer.value("refreshRate").toDouble(); rate >= 1)
         options.fps = int(std::lround(rate));
+    m_connection->stop();
+    m_connection = android() ? static_cast<Session *>(m_phone) : m_computer;
     m_connection->start(m_current.url, options);
 }
 
@@ -401,7 +452,7 @@ void Backend::setMessage(const QString &message) {
 void Backend::showOn(RemotePicture *screen) {
     m_screen = screen;
     m_decoder->setScreen(screen);
-    connect(screen, &RemotePicture::drawnFrom, m_connection,
+    connect(screen, &RemotePicture::drawnFrom, this,
             [this](const QString &where) { m_connection->say(QStringLiteral("The pictures are drawn from %1").arg(where)); });
 }
 
@@ -415,9 +466,7 @@ bool Backend::sendHover(const QByteArray &message) {
 
 void Backend::updateStats() {
     const VideoDecoder::Stats decoded = m_decoder->stats();
-    RtcSession::Stats session;
-    if (RtcSession *rtc = m_connection->session())
-        session = rtc->stats();
+    const Session::Stats session = m_connection->stats();
     const qint64 now = m_clock.elapsed();
     QVariantMap stats;
     stats["codec"] = m_connection->codecName();

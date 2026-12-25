@@ -26,7 +26,7 @@ ApplicationWindow {
     readonly property bool watching: backend.state !== "idle"
     readonly property bool streaming: backend.state === "streaming"
     // The list's single keys, off while a dialog or the remote screen has them.
-    readonly property bool listKeys: !watching && !help.opened && !adding.opened
+    readonly property bool listKeys: !watching && !help.opened && !adding.opened && !phone.opened
     property bool showStats: false
 
     // Where the picture goes: this window's pixels at its own scale, and the
@@ -99,11 +99,13 @@ ApplicationWindow {
         if (streaming) {
             fitToPicture()
             remoteInput.forceActiveFocus()
-            toast(qsTr("Ctrl+Alt+Shift with Q disconnects, Z frees the desktop's shortcuts, F fills the screen, S shows the numbers"))
+            toast(backend.android
+                  ? qsTr("Right click goes back, middle click goes home, and Ctrl+Alt+Shift with Q disconnects")
+                  : qsTr("Ctrl+Alt+Shift with Q disconnects, Z frees the desktop's shortcuts, F fills the screen, S shows the numbers"))
         }
     }
 
-    Shortcut { sequence: "?"; enabled: !win.watching && !adding.opened; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "?"; enabled: !win.watching && !adding.opened && !phone.opened; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: win.listKeys; onActivated: Qt.quit() }
     Shortcut { sequence: "A"; enabled: win.listKeys; onActivated: adding.open() }
     Shortcut { sequence: "R"; enabled: win.listKeys; onActivated: backend.refresh() }
@@ -130,6 +132,29 @@ ApplicationWindow {
             implicitWidth: spinner.size
             implicitHeight: spinner.size
             padding: spinner.padding
+        }
+    }
+
+    // A dialog's main button. Material draws its own with a shader, for the
+    // shadow, and where the CPU draws the window there is none, so all that
+    // showed was the caption. It also colors that by its own rule, so it
+    // can't read on every accent.
+    component MainButton: Button {
+        id: main
+        background: Rectangle {
+            implicitWidth: 64
+            implicitHeight: main.Material.buttonHeight
+            radius: theme.radius
+            color: !main.enabled ? theme.colors.selection : main.down ? Qt.darker(theme.accent, 1.2)
+                   : main.hovered || main.visualFocus ? Qt.lighter(theme.accent, 1.15) : theme.accent
+        }
+        contentItem: Label {
+            text: main.text
+            font: main.font
+            opacity: main.enabled ? 1 : 0.5
+            color: main.enabled ? theme.accentForeground : theme.foreground
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
         }
     }
 
@@ -286,6 +311,7 @@ ApplicationWindow {
                         required property string error
                         required property bool manual
                         required property bool madeScreen
+                        required property bool android
 
                         width: ListView.view.width
                         height: 60
@@ -316,6 +342,7 @@ ApplicationWindow {
                             Label {
                                 Layout.fillWidth: true
                                 text: row.madeScreen ? qsTr("Sized to this window, and resized with it")
+                                      : row.reachable && row.android ? qsTr("Over wireless debugging")
                                       : row.reachable
                                       ? (row.displayName !== row.displayId ? row.displayId + " · " : "")
                                         + qsTr("%1 × %2 at %3 Hz").arg(row.pixelWidth).arg(row.pixelHeight).arg(row.refreshRate)
@@ -518,7 +545,9 @@ ApplicationWindow {
                     // What to do about it, where there is something.
                     readonly property string hint: backend.link === "stalled"
                                                    ? qsTr("Keys and clicks are left out until it answers")
-                                                   : backend.link === "asleep" ? qsTr("Move the pointer to wake it") : ""
+                                                   : backend.link !== "asleep" ? ""
+                                                   : backend.android ? qsTr("Click to wake it")
+                                                                     : qsTr("Move the pointer to wake it")
                     visible: hint !== ""
                     text: hint
                     color: theme.colors.muted
@@ -637,22 +666,157 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     onClicked: adding.close()
                 }
-                Button {
-                    id: addButton
+                MainButton {
                     objectName: "addButton"
                     text: qsTr("Add")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
                     onClicked: adding.add()
-                    // A highlighted button colors its caption by Material's own
-                    // rule, not Material.foreground, so it can't read on every accent.
-                    contentItem: Label {
-                        text: addButton.text
-                        font: addButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
+                }
+            }
+        }
+    }
+
+    // What the owner of an Android device has to do there before this computer
+    // may show it: the first time, and when its wireless debugging went off.
+    Popup {
+        id: phone
+        objectName: "phoneSetup"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(win.width - 48, 480)
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        // closed, unpaired, asking or wrongCode.
+        property string trouble
+        readonly property bool wantsCode: trouble !== "asking"
+        // One paired before only has to be let in again.
+        readonly property bool ready: !wantsCode || code.text.length === 6 || (trouble === "closed" && code.text === "")
+        function go() {
+            if (!ready)
+                return
+            close()
+            backend.setUpPhone(wantsCode ? code.text : "", wantsCode && keepOpen.checked, win.viewer())
+        }
+        onOpened: {
+            code.text = ""
+            if (wantsCode)
+                code.forceActiveFocus()
+            else
+                phoneButton.forceActiveFocus()
+        }
+        onClosed: list.forceActiveFocus()
+
+        Connections {
+            target: backend
+            function onPhoneSetupNeeded(trouble) {
+                phone.trouble = trouble
+                phone.open()
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Let this computer in on %1").arg(backend.hostName)
+                horizontalAlignment: Text.AlignLeft
+                font.pixelSize: 18
+                font.weight: Font.DemiBold
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: phone.trouble === "wrongCode"
+                text: qsTr("Nothing there took that code. It changes every time, and has to stay on the device's screen until this connects.")
+                color: theme.colors.red
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: !phone.wantsCode
+                text: qsTr("It is asking whether to allow this computer. Allow it there, then connect.")
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: phone.trouble === "closed"
+                text: qsTr("On the device, turn on Wireless debugging in Settings, under Developer options.")
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: phone.trouble === "closed"
+                text: qsTr("If there are no Developer options, tap Build number seven times under About phone.")
+                color: theme.colors.muted
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: phone.wantsCode
+                text: phone.trouble === "closed"
+                      ? qsTr("The first time, also tap Wireless debugging, then Pair device with pairing code, and type the code here.")
+                      : qsTr("On the device, open Wireless debugging in Settings, under Developer options, tap Pair device with pairing code, and type the code here.")
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            TextField {
+                id: code
+                objectName: "code"
+                Layout.fillWidth: true
+                visible: phone.wantsCode
+                placeholderText: qsTr("Pairing code")
+                inputMethodHints: Qt.ImhDigitsOnly
+                maximumLength: 6
+                validator: RegularExpressionValidator { regularExpression: /[0-9]*/ }
+                Material.roundedScale: theme.radius
+                onAccepted: phone.go()
+            }
+            CheckBox {
+                id: keepOpen
+                objectName: "keepOpen"
+                Layout.fillWidth: true
+                Layout.leftMargin: -leftPadding
+                visible: phone.wantsCode
+                text: qsTr("Keep it reachable without Wi-Fi")
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: phone.wantsCode
+                text: qsTr("Until it restarts, it then listens on every network it joins, for computers it knows. This turns on its USB debugging too.")
+                color: theme.colors.muted
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: phone.close()
+                }
+                MainButton {
+                    id: phoneButton
+                    objectName: "phoneButton"
+                    text: qsTr("Connect")
+                    enabled: phone.ready
+                    onClicked: phone.go()
+                    Keys.onReturnPressed: phone.go()
                 }
             }
         }

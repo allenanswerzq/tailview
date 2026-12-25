@@ -9,11 +9,15 @@ void HostModel::setHosts(const QList<HostEntry> &hosts) {
     m_rows.clear();
     for (int h = 0; h < m_hosts.size(); ++h) {
         const HostEntry &host = m_hosts[h];
-        if (host.screens)
+        // A phone's own screen is what one comes for; a computer's desktop
+        // shows best on a screen in the viewer's shape.
+        if (host.screens && !host.android())
             m_rows.append({h, -1, true});
         for (int d = 0; d < host.displays.size(); ++d)
             m_rows.append({h, d});
-        if (!host.screens && host.displays.isEmpty() && host.manual)
+        if (host.screens && host.android())
+            m_rows.append({h, -1, true});
+        if (!host.screens && host.displays.isEmpty() && (host.manual || host.android()))
             m_rows.append({h, -1});
     }
     endResetModel();
@@ -64,6 +68,7 @@ QVariant HostModel::data(const QModelIndex &index, int role) const {
     case ErrorRole: return host.error;
     case ManualRole: return host.manual;
     case MadeScreenRole: return row.made;
+    case AndroidRole: return host.android();
     }
     return {};
 }
@@ -74,6 +79,6 @@ QHash<int, QByteArray> HostModel::roleNames() const {
         {DisplayNameRole, "displayName"}, {PixelWidthRole, "pixelWidth"},   {PixelHeightRole, "pixelHeight"},
         {RefreshRateRole, "refreshRate"}, {PrimaryRole, "primary"},         {ReachableRole, "reachable"},
         {PendingRole, "pending"},         {ErrorRole, "error"},             {ManualRole, "manual"},
-        {MadeScreenRole, "madeScreen"},
+        {MadeScreenRole, "madeScreen"},   {AndroidRole, "android"},
     };
 }

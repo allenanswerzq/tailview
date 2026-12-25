@@ -1,8 +1,8 @@
 #pragma once
 
 // What the window shows and does: the Tailview hosts on the tailnet and
-// those added by hand, their displays, and the one display being watched,
-// with how well that is going.
+// those added by hand, their displays, the Android devices there, and the one
+// display being watched, with how well that is going.
 
 #include <QElapsedTimer>
 #include <QObject>
@@ -12,10 +12,12 @@
 #include <QTimer>
 #include <QVariantMap>
 
-#include "connection.h"
 #include "hostapi.h"
 #include "hostmodel.h"
+#include "phonefinder.h"
+#include "session.h"
 
+class PhoneSession;
 class QNetworkAccessManager;
 class RemotePicture;
 class VideoDecoder;
@@ -32,6 +34,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString displayName READ displayName NOTIFY stateChanged)
     // Whether the session watches a screen the host made for this viewer.
     Q_PROPERTY(bool madeScreen READ madeScreen NOTIFY stateChanged)
+    // Whether it watches an Android device.
+    Q_PROPERTY(bool android READ android NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap stats READ stats NOTIFY statsChanged)
     Q_PROPERTY(QString cursorName READ cursorName NOTIFY cursorChanged)
     Q_PROPERTY(bool cursorEmbedded READ cursorEmbedded NOTIFY cursorChanged)
@@ -55,6 +59,7 @@ public:
     QString hostName() const { return m_current.hostName; }
     QString displayName() const { return m_current.displayName; }
     bool madeScreen() const { return m_current.madeScreen; }
+    bool android() const { return m_current.url.scheme() == QLatin1String("adb"); }
     QVariantMap stats() const { return m_stats; }
     QString cursorName() const { return m_cursorName; }
     bool cursorEmbedded() const { return m_cursorEmbedded; }
@@ -70,6 +75,10 @@ public:
     Q_INVOKABLE void connectTo(int row, const QVariantMap &viewer = {});
     // The window changed: a screen made for it follows.
     Q_INVOKABLE void fitScreen(const QVariantMap &viewer);
+    // Goes on with the device phoneSetupNeeded() was about, once its owner
+    // did what it takes: with the code it shows, to pair with it, or empty.
+    // keepOpen has it listen on adb's fixed port until it restarts.
+    Q_INVOKABLE void setUpPhone(const QString &code, bool keepOpen, const QVariantMap &viewer);
     Q_INVOKABLE void stop();
     // Adds a host by its name or address on the tailnet. False when it
     // isn't one.
@@ -85,7 +94,9 @@ public:
     bool sendHover(const QByteArray &message);
 
     // The address with the scheme and port a host listens on, HTTP on 7450
-    // unless it says otherwise. Invalid when it isn't an address.
+    // unless it says otherwise; adb:// and an address is an Android device,
+    // whose port is looked for when it isn't there. Invalid when it isn't an
+    // address.
     static QUrl hostUrl(const QString &address);
     // The screen a viewer (as connectTo has it) would have made for it.
     static ScreenSpec screenFor(const QVariantMap &viewer);
@@ -97,7 +108,10 @@ signals:
     void statsChanged();
     void cursorChanged();
     void linkChanged();
-    // The host's desktop moved its pointer, as Connection::pointerMoved says.
+    // The Android device chosen won't let this computer in yet: closed,
+    // unpaired, asking or wrongCode, as PhoneFinder::Trouble has them.
+    void phoneSetupNeeded(const QString &trouble);
+    // The host's desktop moved its pointer, as Session::pointerMoved says.
     void pointerMoved(double x, double y, quint32 after);
 
 private:
@@ -111,6 +125,9 @@ private:
     };
 
     HostEntry *entry(const QUrl &url);
+    // Shows how this session goes, while it is the one watching.
+    void follow(Session *session);
+    void watch(const QVariantMap &viewer);
     void loadManualHosts();
     void saveManualHosts();
     void readTailnet(const QByteArray &json);
@@ -125,7 +142,10 @@ private:
     QString m_tailscale;
     QNetworkAccessManager *m_network;
     VideoDecoder *m_decoder;
-    Connection *m_connection;
+    Session *m_computer;
+    PhoneSession *m_phone;
+    // The one of the two that watches, or did last.
+    Session *m_connection;
     HostModel m_model;
     QList<HostEntry> m_hosts;
     QPointer<QProcess> m_process;

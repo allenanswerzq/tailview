@@ -20,6 +20,9 @@ struct HostEntry {
     QStringList codecs;
     // Whether the host makes a screen for each viewer.
     bool screens = false;
+
+    // An Android device, watched over adb; anything else runs a host.
+    bool android() const { return url.scheme() == QLatin1String("adb"); }
 };
 
 class HostModel : public QAbstractListModel {
@@ -41,6 +44,7 @@ public:
         ErrorRole,
         ManualRole,
         MadeScreenRole,
+        AndroidRole,
     };
     struct Row {
         int host = -1;

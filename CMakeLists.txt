@@ -70,6 +70,16 @@ FetchContent_Declare(libdatachannel
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(libdatachannel)
 
+# What runs on an Android device: scrcpy's own server, as its release has it.
+# It is copied there for as long as it is watched, so it goes in the binary.
+set(SCRCPY_VERSION 5.2)
+set(scrcpy_server ${CMAKE_BINARY_DIR}/scrcpy/scrcpy-server)
+file(DOWNLOAD
+  https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}
+  ${scrcpy_server}
+  EXPECTED_HASH SHA256=24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56
+  TLS_VERIFY ON)
+
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
 file(GLOB tailview_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
@@ -80,7 +90,8 @@ target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
   PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic)
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-target_compile_definitions(tailview_core PUBLIC TAILVIEW_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(tailview_core PUBLIC
+  TAILVIEW_VERSION="${PROJECT_VERSION}" SCRCPY_VERSION="${SCRCPY_VERSION}")
 
 add_executable(tailview src/main.cpp src/resources.qrc)
 target_link_libraries(tailview PRIVATE tailview_core)
@@ -92,6 +103,10 @@ target_link_libraries(tailview_tests PRIVATE tailview_core Qt6::Test)
 add_test(NAME tailview_tests COMMAND tailview_tests)
 set_tests_properties(tailview_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
+foreach(program tailview tailview_tests)
+  qt_add_resources(${program} scrcpy PREFIX / BASE ${CMAKE_BINARY_DIR}/scrcpy FILES ${scrcpy_server})
+endforeach()
+
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
@@ -99,3 +114,4 @@ install(TARGETS tailview RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/tailview.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/tailview.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)
+install(FILES licenses/scrcpy DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)

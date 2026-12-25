@@ -2,7 +2,7 @@
 
 ![Tailview listing the displays of three computers on a tailnet](docs/screenshot.png)
 
-Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse, over Tailscale. One 3 MB native app does both sides: `tailview` is the viewer, and `tailview host` shares the computer it runs on. Only devices signed in to the same Tailscale account get in, so there are no passwords, tokens, or ports to open.
+Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse, over Tailscale. One 5 MB native app does both sides: `tailview` is the viewer, and `tailview host` shares the computer it runs on. Only devices signed in to the same Tailscale account get in, so there are no passwords, tokens, or ports to open. It shows and works the Android phones and tablets on your tailnet too, with no app to install on them.
 
 ## Share a computer
 
@@ -74,6 +74,31 @@ Super chords, Super+Tab included, reach the remote desktop because Tailview asks
 
 A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus.
 
+## Watch an Android device
+
+Android phones and tablets that are online on your tailnet are in the list as well. Tailview reaches them with Android's own remote access for developers, wireless debugging, so the device needs nothing but Tailscale and that setting, and this computer needs the `adb` command (`android-tools` on Arch). Android 11 or later has wireless debugging.
+
+The first time, on the device:
+
+1. In Settings, under About phone, tap Build number seven times. That turns on Developer options.
+2. Under Developer options, turn on Wireless debugging and tap it to open its page.
+3. Pick the device in Tailview. When it asks for a code, tap Pair device with pairing code on that page and type the six digits.
+
+From then on the device knows this computer, and a pick in the list is enough while wireless debugging is on. Android turns it off when the device restarts or leaves its Wi-Fi network; a Quick settings tile for it, under Developer options, turns it back on. To do without Wi-Fi, tick "Keep it reachable without Wi-Fi" along with the code: until the device restarts, it then listens on adb's fixed port, 5555, on every network it joins, for computers it knows. That turns on its USB debugging too.
+
+"Android screen" is what the device shows. "A screen of its own", from Android 10 on, is one more screen made for this window, at its size and scale, that apps open on while the device goes on showing what it did.
+
+| On this computer | On the device |
+| --- | --- |
+| Left button, drag | A finger |
+| Ctrl + drag | Two fingers, to zoom and turn |
+| Wheel | Scrolls |
+| Right button | Back |
+| Middle button | Home |
+| Forward button | Recent apps |
+| Keys | A keyboard plugged into the device, with the layout set there |
+| Any click or key while its screen is asleep | Wakes it |
+
 ## When the picture stops
 
 While you watch, the host sends a heartbeat twice a second, saying how many pictures it has sent and whether its session is locked and its screen asleep, and the viewer pings it every second on the channel the keys take. So a picture that holds still has a reason, and a notice over it says which:
@@ -82,7 +107,7 @@ While you watch, the host sends a heartbeat twice a second, saying how many pict
 | --- | --- |
 | No answer from *host* for *n* s | Nothing from the host for longer than its heartbeats ever take on this connection. Keys and clicks made meanwhile are left out, so they don't all land at once later; keys and buttons the host already has down are still let go of. A notice says how many were left out. After six seconds the viewer starts the session over, which takes under a second and keeps a screen of its own as it was. |
 | The picture from *host* got lost | The host sent pictures that never showed; the viewer asks for a fresh one. |
-| The screen on *host* is asleep | The host's screen is off, so it sends no pictures. Moving the pointer wakes it. A screen that is asleep when you start watching opens without a picture. |
+| The screen on *host* is asleep | The host's screen is off, so it sends no pictures. Moving the pointer wakes a computer's; an Android device's takes a click or a key. A screen that is asleep when you start watching opens without a picture. |
 | The connection to *host* is slow | Keys take well longer there and back than this connection's best, or more packets are lost than it usually loses. |
 | *host* is locked | The host's session is locked. |
 
@@ -116,6 +141,10 @@ Both sides give memory back. Under the picture the viewer's window is black, and
 
 Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
 
+On an Android device runs the server of [scrcpy](https://github.com/Genymobile/scrcpy), which Tailview carries at a pinned version. It copies the 730 KB file there through adb each time and starts it with the rights of adb's shell; the server deletes the file and ends with the connection. It sends the screen as H.264 from the device's own encoder, and Tailview decodes and shows it the way it does a computer's. Touches and keys go back on a second connection, and a third one is asked every second for a line, which tells how the link is doing, and every other second whether the screen is on. Tailview speaks to the local adb server itself, and has it let go of the device afterwards if it wasn't connected to it before.
+
+Wireless debugging listens on a port Android picks anew each time and announces only on the local network, where a tailnet can't hear it. So Tailview tries 5555 and the port that worked last, and then knocks on every port Android picks from, 30000 to 61000, which takes about three seconds. The port that takes the pairing code is found the same way.
+
 On a MacBook with Intel Iris Plus graphics, the first picture shows 300 to 550 ms after Return, the host encodes a 2560×1600 frame in about 21 ms, and the viewer decodes a 4K H.265 frame in about 5 ms. A host with a Radeon 610M streams a 1080p screen that never stops changing at about 57 fps, and a 4K one at 30.
 
 ## Probe
@@ -145,13 +174,13 @@ The last line puts Tailview in the app launcher for your user.
 
 ## Limits
 
-- No sound, clipboard, or file transfer.
+- No sound, clipboard, or file transfer, for computers and Android devices alike.
 - The viewer is this app only; there is no browser or phone viewer.
-- Linux only. Sharing also needs a wlroots desktop such as Hyprland and a VA-API encoder, so a GNOME or KDE computer can watch but can't share.
-- A screen of the viewer's own needs Hyprland; other wlroots desktops share their real displays only. Hyprland before 0.57 is spoken to with keywords, which hasn't been tried.
+- Computers have to run Linux. Sharing also needs a wlroots desktop such as Hyprland and a VA-API encoder, so a GNOME or KDE computer can watch but can't share.
+- On a computer, a screen of the viewer's own needs Hyprland; other wlroots desktops share their real displays only. Hyprland before 0.57 is spoken to with keywords, which hasn't been tried.
 - While someone watches a screen, other programs on the host that copy it also see the windows a rule keeps out of screen captures. Panels and menus with such a rule (layers) stay black.
 - The pointer is part of the picture, so it moves at the picture's pace, one round trip behind your hand.
 
 ## License
 
-MIT
+MIT. The scrcpy server it carries for Android devices is under the Apache License 2.0, in [licenses/scrcpy](licenses/scrcpy).
