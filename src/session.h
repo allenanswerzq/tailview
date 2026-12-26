@@ -137,6 +137,9 @@ private:
     QTimer m_linkTimer;
     QTimer m_pingTimer;
     qint64 m_linkSinceMs = 0;
+    // Pictures shown so far, and since when the host's haven't shown.
+    quint64 m_shown = 0;
+    qint64 m_lostSinceMs = -1;
     int m_stalledSeconds = 0;
     int m_keyframeAsks = 0;
 };

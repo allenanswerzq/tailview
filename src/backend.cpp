@@ -501,6 +501,7 @@ void Backend::updateStats() {
         m_summaryVideo = session.video;
         m_summaryDecoded = decoded.decoded;
         m_summaryDropped = decoded.dropped;
+        m_summaryFailed = decoded.failed;
         return;
     }
     if (now - m_lastSummaryMs < kSummaryMs)
@@ -508,8 +509,9 @@ void Backend::updateStats() {
     const double seconds = (now - m_lastSummaryMs) / 1000.0;
     const VideoReceiver::Stats &was = m_summaryVideo;
     m_connection->say(
-        QStringLiteral("%1 fps, %2 Mbit/s, %3 × %4 %5 decoded on the %6 in %7 ms (%8 dropped); packets %9 come, "
-                       "%10 asked for again, %11 recovered, %12 lost; %13 keyframes asked for; round trip %14 ms "
+        QStringLiteral("%1 fps, %2 Mbit/s, %3 × %4 %5 decoded on the %6 in %7 ms (%8 dropped, %19 failed); packets %9 "
+                       "come, %10 asked for again, %11 recovered, %12 lost, making %20 pictures (%21 keyframes); "
+                       "%13 keyframes asked for; round trip %14 ms "
                        "(ICE %15 ms, best %16 ms); beats every %17 ms, jitter %18 ms")
             .arg(qRound((decoded.decoded - m_summaryDecoded) / seconds))
             .arg((session.video.bytes - was.bytes) * 8 / seconds / 1e6, 0, 'f', 2)
@@ -527,9 +529,13 @@ void Backend::updateStats() {
             .arg(session.roundTripMs)
             .arg(watch.bestRoundTripMs())
             .arg(watch.lastBeat().everyMs)
-            .arg(watch.jitterMs()));
+            .arg(watch.jitterMs())
+            .arg(decoded.failed - m_summaryFailed)
+            .arg(session.video.frames - was.frames)
+            .arg(session.video.keyframes - was.keyframes));
     m_lastSummaryMs = now;
     m_summaryVideo = session.video;
     m_summaryDecoded = decoded.decoded;
     m_summaryDropped = decoded.dropped;
+    m_summaryFailed = decoded.failed;
 }

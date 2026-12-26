@@ -166,4 +166,5 @@ private:
     VideoReceiver::Stats m_summaryVideo;
     uint64_t m_summaryDecoded = 0;
     uint64_t m_summaryDropped = 0;
+    uint64_t m_summaryFailed = 0;
 };

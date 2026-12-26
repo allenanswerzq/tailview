@@ -16,6 +16,10 @@ extern "C" {
 
 namespace {
 
+// A keyframe asked for can get lost on the way like anything else: when none
+// came for this long, the decoder asks again.
+constexpr std::chrono::seconds kAskAgain{1};
+
 AVPixelFormat pickHardware(AVCodecContext *, const AVPixelFormat *formats) {
     for (const AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE; ++f) {
         if (*f == AV_PIX_FMT_VAAPI)
@@ -201,14 +205,20 @@ void VideoDecoder::run() {
             if (m_reset) {
                 m_reset = false;
                 m_waitForKeyframe = true;
+                m_askedForKeyframe = std::chrono::steady_clock::now();
                 if (m_queue.empty())
                     continue;
             }
             encoded = std::move(m_queue.front());
             m_queue.pop_front();
         }
-        if (m_waitForKeyframe && !encoded.keyframe)
+        if (m_waitForKeyframe && !encoded.keyframe) {
+            if (const auto now = std::chrono::steady_clock::now(); now - m_askedForKeyframe >= kAskAgain) {
+                m_askedForKeyframe = now;
+                QMetaObject::invokeMethod(this, &VideoDecoder::keyframeNeeded, Qt::QueuedConnection);
+            }
             continue;
+        }
         if (!m_context || m_codec != encoded.codec) {
             if (!open(encoded.codec, !m_hardwareFailed) && !open(encoded.codec, false))
                 continue;
@@ -255,6 +265,7 @@ void VideoDecoder::run() {
                 m_hardwareFailed = true;
             closeCodec();
             m_waitForKeyframe = true;
+            m_askedForKeyframe = std::chrono::steady_clock::now();
             QMetaObject::invokeMethod(this, &VideoDecoder::keyframeNeeded, Qt::QueuedConnection);
         }
     }

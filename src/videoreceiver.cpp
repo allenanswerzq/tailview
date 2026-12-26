@@ -7,11 +7,30 @@
 namespace {
 
 constexpr uint8_t kStartCode[4] = {0, 0, 0, 1};
+// Packets this far from the last ones are a stream that started over, or came
+// back after a long silence; the host keeps fewer than this to send again.
+constexpr int64_t kStartedOver = 4000;
+// With more than this missing in one go, a keyframe is less to send than the
+// packets, and shows sooner.
+constexpr int64_t kWorthAskingFor = 500;
+// How long a keyframe asked for may take to start coming, and to be whole,
+// before another is asked for.
+constexpr int64_t kKeyframeStartsUs = 500'000;
+constexpr int64_t kKeyframeWholeUs = 1'000'000;
+// Times to ask whether more came after the last whole frame.
+constexpr int kTailAsks = 6;
+// Packets asked for past the last one: what one entry of a NACK names.
+constexpr int kTailPackets = 17;
 
 bool h264Key(int type) { return type == 5; }
-bool h264StartsKey(int type) { return type == 5 || type == 7; }
 bool h265Key(int type) { return type >= 16 && type <= 21; }
-bool h265StartsKey(int type) { return h265Key(type) || type == 32 || type == 33; }
+
+// Whether a keyframe starts with this NAL unit: its parameter sets, or, when
+// those were lost, its first slice, which says so in the bit after the header.
+bool h264StartsKey(int type, uint8_t next) { return type == 7 || (h264Key(type) && (next & 0x80)); }
+bool h265StartsKey(int type, uint8_t next) {
+    return type == 32 || type == 33 || (h265Key(type) && (next & 0x80));
+}
 
 void appendNal(std::vector<uint8_t> &out, const uint8_t *nal, size_t size) {
     out.insert(out.end(), kStartCode, kStartCode + 4);
@@ -28,6 +47,7 @@ void VideoReceiver::reset() {
     m_missing.clear();
     m_next = m_highest = m_first = -1;
     m_waitForKeyframe = true;
+    m_keyframeDue = true;
     m_received = 0;
     m_expectedPrior = 0;
     m_receivedPrior = 0;
@@ -42,7 +62,8 @@ void VideoReceiver::receive(const rtp::Packet &packet, int64_t nowUs) {
     if (retransmission) {
         // RFC 4588: the original sequence number, then the original payload.
         // Shorter ones are padding the host sends to probe the link.
-        if (size < 2)
+        // One from before the stream's first packet is of the stream before.
+        if (size < 2 || m_next < 0)
             return;
         sequence = rtp::readU16(payload);
         payload += 2;
@@ -57,16 +78,16 @@ void VideoReceiver::receive(const rtp::Packet &packet, int64_t nowUs) {
     m_stats.packets++;
     m_stats.bytes += size;
     m_lastArrivalUs = nowUs;
+    m_tailNacks = 0;
 
-    const int64_t extended = m_unwrapper.unwrap(sequence);
-    if (m_next < 0) {
-        m_next = m_first = extended;
-        m_highest = extended - 1;
-    }
-    // A jump this far is a restarted stream, not loss.
-    if (extended > m_highest + 4000) {
+    int64_t extended = m_unwrapper.unwrap(sequence);
+    if (m_next >= 0 && std::abs(extended - m_highest) > kStartedOver) {
+        if (retransmission)
+            return;
         reset();
-        m_unwrapper.unwrap(sequence);
+        extended = m_unwrapper.unwrap(sequence);
+    }
+    if (m_next < 0) {
         m_next = m_first = extended;
         m_highest = extended - 1;
     }
@@ -89,8 +110,12 @@ void VideoReceiver::receive(const rtp::Packet &packet, int64_t nowUs) {
         m_missing.erase(missing);
     }
     if (extended > m_highest) {
-        for (int64_t s = m_highest + 1; s < extended; ++s)
-            m_missing.emplace(s, Missing{nowUs, 0, 0});
+        const int64_t gone = extended - m_highest - 1;
+        if (gone > kWorthAskingFor)
+            m_stats.lost += uint64_t(gone);
+        else
+            for (int64_t s = m_highest + 1; s < extended; ++s)
+                m_missing.emplace(s, Missing{nowUs, 0, 0});
         m_highest = extended;
     }
     m_received++;
@@ -100,35 +125,21 @@ void VideoReceiver::receive(const rtp::Packet &packet, int64_t nowUs) {
 
 void VideoReceiver::assemble(int64_t nowUs) {
     for (;;) {
-        if (m_waitForKeyframe) {
-            const auto key = std::find_if(m_packets.begin(), m_packets.end(),
-                                          [&](const auto &entry) { return startsKeyframe(entry.second.payload); });
-            if (key == m_packets.end()) {
-                // Nothing here starts a keyframe. The first missing packet
-                // still might, so hold there; drop what comes before it.
-                const auto missing = m_missing.lower_bound(m_next);
-                const int64_t until = missing != m_missing.end() ? missing->first : m_highest + 1;
-                m_packets.erase(m_packets.begin(), m_packets.lower_bound(until));
-                m_next = until;
-                return;
-            }
-            m_next = key->first;
-            m_packets.erase(m_packets.begin(), key);
-            m_missing.erase(m_missing.begin(), m_missing.lower_bound(m_next));
-            m_waitForKeyframe = false;
-        }
+        if (m_waitForKeyframe && !findKeyframe())
+            return;
 
         // m_next sits where a frame starts: walk its packets to the marker.
-        auto first = m_packets.find(m_next);
-        if (first == m_packets.end())
-            return;
-        const uint32_t timestamp = first->second.timestamp;
-        int64_t end = -1;
+        const auto first = m_packets.lower_bound(m_next);
+        int64_t end = -1, gone = -1;
         auto it = first;
         for (int64_t s = m_next;; ++s, ++it) {
-            if (it == m_packets.end() || it->first != s)
-                return;
-            if (it->second.timestamp != timestamp) {
+            if (it == m_packets.end() || it->first != s) {
+                if (s > m_highest || m_missing.count(s))
+                    return;
+                gone = s;
+                break;
+            }
+            if (it->second.timestamp != first->second.timestamp) {
                 // The host never marked the end; the new timestamp does.
                 end = s - 1;
                 break;
@@ -138,9 +149,17 @@ void VideoReceiver::assemble(int64_t nowUs) {
                 break;
             }
         }
+        if (gone >= 0) {
+            // This frame can't be decoded, and the frames after it refer
+            // back to it.
+            skipBrokenFrame(gone);
+            m_waitForKeyframe = true;
+            m_keyframeDue = true;
+            continue;
+        }
 
         EncodedFrame frame;
-        frame.timestamp = timestamp;
+        frame.timestamp = first->second.timestamp;
         frame.codec = m_config.codec;
         frame.receivedUs = nowUs;
         const auto last = m_packets.upper_bound(end);
@@ -148,8 +167,10 @@ void VideoReceiver::assemble(int64_t nowUs) {
             frame.keyframe |= depacketize(p->second.payload, frame.data);
         m_packets.erase(first, last);
         m_next = end + 1;
-        if (frame.data.empty())
+        if (frame.data.empty() || (m_waitForKeyframe && !frame.keyframe))
             continue;
+        m_waitForKeyframe = false;
+        m_keyframeDue = false;
         m_stats.frames++;
         if (frame.keyframe)
             m_stats.keyframes++;
@@ -158,39 +179,71 @@ void VideoReceiver::assemble(int64_t nowUs) {
     }
 }
 
+// Moves on to where a keyframe starts, if one does.
+bool VideoReceiver::findKeyframe() {
+    const auto key = std::find_if(m_packets.begin(), m_packets.end(),
+                                  [&](const auto &entry) { return startsKeyframe(entry.second.payload); });
+    if (key == m_packets.end()) {
+        // The first missing packet still might, so hold there; drop what
+        // comes before it.
+        const auto missing = m_missing.lower_bound(m_next);
+        m_next = missing != m_missing.end() ? missing->first : m_highest + 1;
+    } else {
+        m_next = key->first;
+    }
+    m_packets.erase(m_packets.begin(), m_packets.lower_bound(m_next));
+    m_missing.erase(m_missing.begin(), m_missing.lower_bound(m_next));
+    return key != m_packets.end();
+}
+
+// Drops the frame at m_next, which this packet is gone from: what came of it
+// before the packet and after.
+void VideoReceiver::skipBrokenFrame(int64_t gone) {
+    const auto first = m_packets.lower_bound(m_next);
+    auto rest = m_packets.lower_bound(gone);
+    m_next = gone + 1;
+    if (first != rest) {
+        for (const uint32_t timestamp = first->second.timestamp;
+             rest != m_packets.end() && rest->second.timestamp == timestamp; ++rest)
+            m_next = rest->first + 1;
+    }
+    m_packets.erase(first, rest);
+    m_missing.erase(m_missing.begin(), m_missing.lower_bound(m_next));
+}
+
 bool VideoReceiver::startsKeyframe(const std::vector<uint8_t> &p) const {
     if (m_config.codec == VideoCodec::H264) {
-        if (p.empty())
+        if (p.size() < 2)
             return false;
         const int type = p[0] & 0x1f;
         if (type == 28)
-            return p.size() > 1 && (p[1] & 0x80) && h264StartsKey(p[1] & 0x1f);
+            return p.size() > 2 && (p[1] & 0x80) && h264StartsKey(p[1] & 0x1f, p[2]);
         if (type == 24) {
             for (size_t off = 1; off + 3 <= p.size();) {
                 const size_t n = rtp::readU16(p.data() + off);
-                if (n && off + 2 + n <= p.size() && h264StartsKey(p[off + 2] & 0x1f))
+                if (n > 1 && off + 2 + n <= p.size() && h264StartsKey(p[off + 2] & 0x1f, p[off + 3]))
                     return true;
                 off += 2 + n;
             }
             return false;
         }
-        return h264StartsKey(type);
+        return h264StartsKey(type, p[1]);
     }
-    if (p.size() < 2)
+    if (p.size() < 3)
         return false;
     const int type = (p[0] >> 1) & 0x3f;
     if (type == 49)
-        return p.size() > 2 && (p[2] & 0x80) && h265StartsKey(p[2] & 0x3f);
+        return p.size() > 3 && (p[2] & 0x80) && h265StartsKey(p[2] & 0x3f, p[3]);
     if (type == 48) {
         for (size_t off = 2; off + 3 <= p.size();) {
             const size_t n = rtp::readU16(p.data() + off);
-            if (n && off + 2 + n <= p.size() && h265StartsKey((p[off + 2] >> 1) & 0x3f))
+            if (n > 2 && off + 2 + n <= p.size() && h265StartsKey((p[off + 2] >> 1) & 0x3f, p[off + 4]))
                 return true;
             off += 2 + n;
         }
         return false;
     }
-    return h265StartsKey(type);
+    return h265StartsKey(type, p[2]);
 }
 
 bool VideoReceiver::depacketize(const std::vector<uint8_t> &payload, std::vector<uint8_t> &out) const {
@@ -288,14 +341,19 @@ void VideoReceiver::poll(int64_t nowUs) {
         }
         ++it;
     }
-    // A frame whose last packets went missing shows no gap until the next
-    // frame comes, which can be a while on a still screen; ask for the packet
-    // after the last one, which the host retransmits if it sent it.
-    const int64_t tailWaitUs = std::max<int64_t>(m_rttUs * 2, 20000);
-    if (!m_packets.empty() && !m_packets.rbegin()->second.marker && nowUs - m_lastArrivalUs > tailWaitUs
+    // The last packets before the screen holds still show no gap when they go
+    // missing, and without them what shows is out of date until the screen
+    // changes again. Ask for the packets after the last one, which the host
+    // sends again if there were any: until the frame is whole, or, when it is,
+    // a few times, further and further apart.
+    const bool whole = m_next > m_highest;
+    const int64_t tailWaitUs = std::max<int64_t>(m_rttUs * 2, 20000) << (whole ? m_tailNacks : 0);
+    if (m_highest >= 0 && (!whole || m_tailNacks < kTailAsks) && nowUs - m_lastArrivalUs > tailWaitUs
         && nowUs - m_lastTailNackUs > tailWaitUs) {
         m_lastTailNackUs = nowUs;
-        nacks.push_back(uint16_t(m_highest + 1));
+        m_tailNacks = std::min(m_tailNacks + 1, kTailAsks);
+        for (int i = 1; i <= kTailPackets; ++i)
+            nacks.push_back(uint16_t(m_highest + i));
     }
     if (!nacks.empty() && sendRtcp && m_ssrc) {
         for (size_t i = 0; i < nacks.size(); i += 64) {
@@ -304,22 +362,25 @@ void VideoReceiver::poll(int64_t nowUs) {
         }
     }
 
-    if (gaveUp) {
-        // The frame that needed the packet can't be decoded, and the frames
-        // after it refer back to it.
-        m_waitForKeyframe = true;
-        requestKeyframe(nowUs);
+    if (gaveUp)
         assemble(nowUs);
-    } else if (m_waitForKeyframe && m_ssrc && nowUs - m_lastKeyframeRequestUs > 1000000) {
-        requestKeyframe(nowUs);
+    if (m_waitForKeyframe && m_ssrc) {
+        const auto next = m_packets.find(m_next);
+        const bool coming = next != m_packets.end() && startsKeyframe(next->second.payload);
+        const int64_t patience = std::max(coming ? kKeyframeWholeUs : kKeyframeStartsUs, m_rttUs * 4);
+        if (nowUs - m_lastKeyframeRequestUs > patience)
+            m_keyframeDue = true;
     }
+    if (m_keyframeDue)
+        requestKeyframe(nowUs);
 
     if (m_ssrc && nowUs - m_lastReportUs >= 1000000)
         sendReport(nowUs);
 }
 
 void VideoReceiver::requestKeyframe(int64_t nowUs) {
-    if (nowUs - m_lastKeyframeRequestUs < std::max<int64_t>(m_rttUs * 2, 200000))
+    m_keyframeDue = nowUs - m_lastKeyframeRequestUs < std::max<int64_t>(m_rttUs * 2, 200000);
+    if (m_keyframeDue)
         return;
     m_lastKeyframeRequestUs = nowUs;
     m_stats.keyframeRequests++;

@@ -11,6 +11,7 @@
 #include <QSize>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -84,6 +85,7 @@ private:
     VideoCodec m_codec = VideoCodec::H264;
     bool m_hardwareFailed = false;
     bool m_waitForKeyframe = true;
+    std::chrono::steady_clock::time_point m_askedForKeyframe;
 
     QPointer<RemotePicture> m_screen;
     PicturePointer m_latest;

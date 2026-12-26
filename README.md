@@ -106,7 +106,7 @@ While you watch, the host sends a heartbeat twice a second, saying how many pict
 | Notice | Means |
 | --- | --- |
 | No answer from *host* for *n* s | Nothing from the host for longer than its heartbeats ever take on this connection. Keys and clicks made meanwhile are left out, so they don't all land at once later; keys and buttons the host already has down are still let go of. A notice says how many were left out. After six seconds the viewer starts the session over, which takes under a second and keeps a screen of its own as it was. |
-| The picture from *host* got lost | The host sent pictures that never showed; the viewer asks for a fresh one. |
+| The picture from *host* got lost | The host sent pictures that never showed; the viewer asks for a fresh one every second, and after five seconds without starts the session over, which keeps a screen of its own as it was. |
 | The screen on *host* is asleep | The host's screen is off, so it sends no pictures. Moving the pointer wakes a computer's; an Android device's takes a click or a key. A screen that is asleep when you start watching opens without a picture. |
 | The connection to *host* is slow | Keys take well longer there and back than this connection's best, or more packets are lost than it usually loses. |
 | *host* is locked | The host's session is locked. |

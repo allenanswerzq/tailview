@@ -115,6 +115,7 @@ lost, and 2 when the run could not start or had to stop.
   It uses the compositor's own keymap, so keys arrive as a real keyboard's
   would.
 - badlink.py: the bad network test, below
+- loss.py: the lost pictures test, below
 
 ## Moving windows about
 
@@ -182,4 +183,25 @@ host's interface to this computer (tailscale0), and --wake how often to
 nudge the host's pointer so its screen stays awake. The host needs
 passwordless `sudo tc` and ssh access. The probe's own log goes to
 probe.log in ~/.local/state/tailview, beside the viewer's.
+
+## Lost pictures
+
+loss.py needs no other computer. It shares an agent display, with a window on
+it that never holds still, and watches it with tailview probe, over a
+network of their own that nothing else is in and that loses packets in
+bursts: a third to all of them for up to a second, then a few seconds with
+hardly any lost, as Wi-Fi does. No picture may stay lost for longer than
+--patience seconds, and the session may not have to start over.
+
+    tests/stress/loss.py --display wayland-agent-NNN \
+        --hyprland SIGNATURE-agent-NNN --bursts 40 --seed 2
+
+Give it more than one tailview and they all watch at the same time over the
+same link, which shows whether a change made a difference:
+
+    tests/stress/loss.py --display ... --hyprland ... \
+        ~/.nix-profile/bin/tailview build/tailview
+
+--verbose adds what each viewer logged. The link needs no root: the test has
+a network and mount namespace of its own (unshare).
 

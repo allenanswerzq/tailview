@@ -11,6 +11,8 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QQueue>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -24,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -226,14 +229,182 @@ QByteArray bytes(const std::vector<uint8_t> &data) {
     return QByteArray(reinterpret_cast<const char *>(data.data()), qsizetype(data.size()));
 }
 
+// A host and the network to it, for the receiver: H.265 pictures at sixty a
+// second, cut into packets as the host cuts them, over a link that loses and
+// delays what it is told to. A keyframe when asked for one, a lost packet
+// again when asked for it, as long as the host still has it: as it was, as
+// this host sends them, or, on an odd seed, on a stream of its own (RFC 4588).
+class LossyStream {
+public:
+    LossyStream(quint32 seed, uint16_t firstSequence)
+        : m_random(seed), m_ownStream(seed % 2), m_sequence(firstSequence),
+          m_receiver({VideoCodec::H265, 98, m_ownStream ? 99 : -1, 1}) {
+        m_receiver.setRoundTrip(kDelayUs * 2);
+        m_receiver.sendRtcp = [this](std::vector<uint8_t> &&packet) {
+            if (!lost())
+                m_toHost.insert(m_nowUs + kDelayUs, std::move(packet));
+        };
+        m_receiver.onFrame = [this](EncodedFrame &&frame) { take(frame); };
+    }
+
+    // Runs this long, losing this share of the packets each way.
+    void run(int ms, double loss) {
+        m_loss = loss;
+        for (const qint64 until = m_nowUs + qint64(ms) * 1000; m_nowUs < until; m_nowUs += 1000) {
+            if (m_nowUs >= m_nextPictureUs && (!m_still || m_keyframe)) {
+                m_nextPictureUs = m_nowUs + 16000;
+                sendPicture();
+            }
+            for (auto it = m_toHost.begin(); it != m_toHost.end() && it.key() <= m_nowUs; it = m_toHost.erase(it))
+                hear(it.value());
+            for (auto it = m_toViewer.begin(); it != m_toViewer.end() && it.key() <= m_nowUs; it = m_toViewer.erase(it)) {
+                const auto packet = rtp::parse(it.value().data(), it.value().size());
+                QVERIFY(packet);
+                m_receiver.receive(*packet, m_nowUs);
+            }
+            if (m_nowUs % 5000 == 0)
+                m_receiver.poll(m_nowUs);
+        }
+    }
+    // Packets that went unseen, all of them.
+    void skip(int packets) { m_sequence = uint16_t(m_sequence + packets); }
+    // A screen that holds still sends nothing, but for a keyframe asked for.
+    void holdStill(bool still) { m_still = still; }
+
+    qint64 sinceShownMs() const { return (m_nowUs - m_shownUs) / 1000; }
+    // Whether the last picture sent is the one that shows.
+    bool upToDate() const { return m_shown > 0 && m_last + 1 == m_pictures; }
+    QString wrong() const { return m_wrong; }
+
+private:
+    static constexpr qint64 kDelayUs = 15000;
+    static constexpr int kHistory = 2048;
+
+    bool lost() { return m_random.generateDouble() < m_loss; }
+
+    void sendPicture() {
+        const bool key = std::exchange(m_keyframe, false);
+        const quint32 number = m_pictures++;
+        std::vector<std::vector<uint8_t>> payloads;
+        if (key)
+            payloads = {{32 << 1, 1, 7}, {33 << 1, 1, 7}, {34 << 1, 1, 7}};
+        // Two slices, the second no place to start from; every fragment says
+        // which picture it is of, whether that is a keyframe, and which one it is.
+        const int type = key ? 19 : 1;
+        const int fragments = key ? 20 : 2;
+        for (int slice = 0; slice < 2; ++slice) {
+            for (int i = 0; i < fragments; ++i) {
+                const uint8_t header = uint8_t((i == 0 ? 0x80 : 0) | (i == fragments - 1 ? 0x40 : 0) | type);
+                std::vector<uint8_t> payload{49 << 1, 1, header, uint8_t(i == 0 && slice == 0 ? 0x80 : 0)};
+                rtp::appendU32(payload, number);
+                payload.push_back(uint8_t(key));
+                payload.push_back(uint8_t(slice * fragments + i));
+                payloads.push_back(std::move(payload));
+            }
+        }
+        for (size_t i = 0; i < payloads.size(); ++i) {
+            const uint16_t sequence = m_sequence++;
+            const std::vector<uint8_t> packet =
+                rtpPacket(98, sequence, 1000 + number * 1500, i + 1 == payloads.size(), payloads[i]);
+            m_sent.insert(sequence, packet);
+            m_order.enqueue(sequence);
+            if (m_order.size() > kHistory)
+                m_sent.remove(m_order.dequeue());
+            if (!lost())
+                m_toViewer.insert(m_nowUs + kDelayUs, packet);
+        }
+    }
+
+    void hear(const std::vector<uint8_t> &packet) {
+        if (packet[1] == 206)
+            m_keyframe = true;
+        if (packet[1] != 205)
+            return;
+        for (size_t at = 12; at + 4 <= packet.size(); at += 4) {
+            const uint16_t first = rtp::readU16(packet.data() + at);
+            const uint16_t mask = rtp::readU16(packet.data() + at + 2);
+            for (int i = 0; i <= 16; ++i) {
+                const uint16_t sequence = uint16_t(first + i);
+                if ((i > 0 && !(mask >> (i - 1) & 1)) || !m_sent.contains(sequence) || lost())
+                    continue;
+                const std::vector<uint8_t> original = m_sent.value(sequence);
+                // Now and then slower than the viewer waits for it.
+                const qint64 late = m_random.bounded(20) == 0 ? 500000 : m_random.bounded(20000);
+                const qint64 arrives = m_nowUs + kDelayUs + late;
+                if (!m_ownStream) {
+                    m_toViewer.insert(arrives, original);
+                    continue;
+                }
+                std::vector<uint8_t> payload;
+                rtp::appendU16(payload, sequence);
+                payload.insert(payload.end(), original.begin() + 12, original.end());
+                m_toViewer.insert(arrives, rtpPacket(99, m_rtxSequence++, rtp::readU32(original.data() + 4),
+                                                     original[1] & 0x80, payload));
+            }
+        }
+    }
+
+    // A picture the receiver handed over: whole, and either a keyframe or the
+    // one right after the last.
+    void take(const EncodedFrame &frame) {
+        const quint32 number = (frame.timestamp - 1000) / 1500;
+        const QByteArray data = bytes(frame.data);
+        const int fragments = frame.keyframe ? 40 : 4;
+        const QByteArray start = QByteArray::fromHex("00000001");
+        QByteArray expected;
+        if (frame.keyframe) {
+            for (const char *set : {"400107", "420107", "440107"})
+                expected += start + QByteArray::fromHex(set);
+        }
+        for (int i = 0; i < fragments; ++i) {
+            if (i % (fragments / 2) == 0)
+                expected += start + char((frame.keyframe ? 19 : 1) << 1) + char(1);
+            std::vector<uint8_t> part{uint8_t(i == 0 ? 0x80 : 0)};
+            rtp::appendU32(part, number);
+            part.push_back(uint8_t(frame.keyframe));
+            part.push_back(uint8_t(i));
+            expected += bytes(part);
+        }
+        // One that lost its parameter sets still has all of its slices.
+        if (data != expected && !(frame.keyframe && data.size() >= expected.size() - 21 && expected.endsWith(data)))
+            m_wrong = QStringLiteral("picture %1 came in pieces").arg(number);
+        if (!frame.keyframe && number != m_last + 1)
+            m_wrong = QStringLiteral("picture %1 came after %2").arg(number).arg(m_last);
+        m_last = number;
+        m_shownUs = m_nowUs;
+        ++m_shown;
+    }
+
+    QRandomGenerator m_random;
+    bool m_ownStream;
+    uint16_t m_sequence;
+    uint16_t m_rtxSequence = 0;
+    VideoReceiver m_receiver;
+    qint64 m_nowUs = 1000000;
+    qint64 m_nextPictureUs = 0;
+    qint64 m_shownUs = 0;
+    double m_loss = 0;
+    bool m_keyframe = true;
+    bool m_still = false;
+    quint32 m_pictures = 0;
+    quint32 m_last = 0;
+    int m_shown = 0;
+    QString m_wrong;
+    QMultiMap<qint64, std::vector<uint8_t>> m_toViewer;
+    QMultiMap<qint64, std::vector<uint8_t>> m_toHost;
+    QHash<uint16_t, std::vector<uint8_t>> m_sent;
+    QQueue<uint16_t> m_order;
+};
+
 // A screen for the host to share in the tests: a picture that changes color
 // thirty times a second, encoded by x264 or x265 as the GPU would.
 class PatternSource : public VideoSource {
 public:
     // fail, when given, is how a test makes the screen go away under the
-    // session.
-    explicit PatternSource(const StreamRequest &request, std::function<void(const QString &)> *fail = nullptr)
-        : m_request(request), m_fail(fail) {}
+    // session. After this many good pictures, those that follow show nothing.
+    explicit PatternSource(const StreamRequest &request, std::function<void(const QString &)> *fail = nullptr,
+                           int good = std::numeric_limits<int>::max())
+        : m_request(request), m_fail(fail), m_good(good) {}
     ~PatternSource() override { stop(); }
 
     bool start(Sink sink, QString *error) override {
@@ -264,14 +435,19 @@ private:
             bool keyframe = false;
             if (m_encoder.encode(image.constBits(), int(image.bytesPerLine()), m_keyframe.exchange(false) || n == 0,
                                  n * 33333, out, &keyframe)
-                && !out.empty())
+                && !out.empty()) {
+                // Filler, which H.264 decoders skip.
+                if (n >= m_good)
+                    out = {0, 0, 0, 1, 12, 0xff, 0xff, 0x80};
                 m_sink.frame(out.data(), out.size(), keyframe);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
         }
     }
 
     StreamRequest m_request;
     std::function<void(const QString &)> *m_fail;
+    int m_good;
     VideoEncoder m_encoder;
     Sink m_sink;
     std::thread m_thread;
@@ -1228,12 +1404,12 @@ private slots:
         receiver.onFrame = [&](EncodedFrame &&frame) { frames << frame; };
 
         // An IDR slice in two FU-A fragments, then a one-packet P frame.
-        receive(receiver, 96, 1, 1000, false, {0x7c, 0x85, 1, 2, 3});
+        receive(receiver, 96, 1, 1000, false, {0x7c, 0x85, 0x81, 2, 3});
         QVERIFY(frames.isEmpty());
         receive(receiver, 96, 2, 1000, true, {0x7c, 0x45, 4, 5, 6});
         receive(receiver, 96, 3, 4000, true, {0x41, 9});
         QCOMPARE(frames.size(), 2);
-        QCOMPARE(bytes(frames[0].data), QByteArray::fromHex("00000001" "65" "010203040506"));
+        QCOMPARE(bytes(frames[0].data), QByteArray::fromHex("00000001" "65" "810203040506"));
         QVERIFY(frames[0].keyframe);
         QCOMPARE(bytes(frames[1].data), QByteArray::fromHex("00000001" "4109"));
         QVERIFY(!frames[1].keyframe);
@@ -1246,7 +1422,7 @@ private slots:
         receiver.onFrame = [&](EncodedFrame &&frame) { frames << frame; };
         receiver.sendRtcp = [&](std::vector<uint8_t> &&packet) { rtcp << bytes(packet); };
 
-        receive(receiver, 96, 10, 1000, false, {0x7c, 0x85, 1});
+        receive(receiver, 96, 10, 1000, false, {0x7c, 0x85, 0x81});
         receive(receiver, 96, 12, 1000, true, {0x7c, 0x45, 3}, 1000);
         receiver.poll(2000);
         // A generic NACK (RTPFB, FMT 1) for packet 11.
@@ -1260,7 +1436,7 @@ private slots:
         // The retransmission: its own sequence, then the original's, then the payload.
         receive(receiver, 97, 500, 1000, false, {0x00, 0x0b, 0x7c, 0x05, 2}, 3000);
         QCOMPARE(frames.size(), 1);
-        QCOMPARE(bytes(frames[0].data), QByteArray::fromHex("00000001" "65" "010203"));
+        QCOMPARE(bytes(frames[0].data), QByteArray::fromHex("00000001" "65" "810203"));
         QCOMPARE(receiver.stats().nacked, 1u);
         QCOMPARE(receiver.stats().recovered, 1u);
     }
@@ -1272,7 +1448,7 @@ private slots:
         receiver.onFrame = [&](EncodedFrame &&frame) { frames << frame; };
         receiver.sendRtcp = [&](std::vector<uint8_t> &&packet) { rtcp << bytes(packet); };
 
-        receive(receiver, 96, 20, 1000, true, {0x65, 1});
+        receive(receiver, 96, 20, 1000, true, {0x65, 0x81});
         receive(receiver, 96, 21, 4000, false, {0x7c, 0x81, 1});
         receive(receiver, 96, 23, 4000, true, {0x7c, 0x41, 3});
         receive(receiver, 96, 24, 7000, true, {0x41, 4});
@@ -1287,9 +1463,88 @@ private slots:
         QCOMPARE(frames.size(), 1);
         receive(receiver, 96, 25, 10000, true, {0x41, 5}, 510000);
         QCOMPARE(frames.size(), 1);
-        receive(receiver, 96, 26, 13000, true, {0x65, 6}, 520000);
+        receive(receiver, 96, 26, 13000, true, {0x65, 0x86}, 520000);
         QCOMPARE(frames.size(), 2);
         QVERIFY(frames[1].keyframe);
+    }
+
+    void receiverGetsPastABrokenKeyframe() {
+        VideoReceiver receiver({VideoCodec::H264, 96, -1, 1});
+        QList<EncodedFrame> frames;
+        receiver.onFrame = [&](EncodedFrame &&frame) { frames << frame; };
+
+        // The middle of a keyframe never comes, and the receiver gives up on it.
+        receive(receiver, 96, 30, 1000, false, {0x7c, 0x85, 0x81});
+        receive(receiver, 96, 32, 1000, true, {0x7c, 0x45, 3});
+        receive(receiver, 96, 33, 4000, true, {0x41, 4});
+        receiver.poll(500000);
+        QCOMPARE(receiver.stats().lost, 1u);
+        QVERIFY(frames.isEmpty());
+        // The keyframe after it shows, and what follows that.
+        receive(receiver, 96, 34, 7000, true, {0x65, 0x85}, 510000);
+        receive(receiver, 96, 35, 10000, true, {0x41, 6}, 520000);
+        QCOMPARE(frames.size(), 2);
+        QVERIFY(frames[0].keyframe);
+        QCOMPARE(bytes(frames[0].data), QByteArray::fromHex("00000001" "6585"));
+    }
+
+    void receiverOutlivesALongSilence() {
+        // The network goes away for as long as this many packets take, before
+        // and after the sequence numbers have started over from zero.
+        for (int gone : {300, 3000, 5000, 20000, 40000, 60000}) {
+            for (int beforeMs : {1000, 300000}) {
+                LossyStream stream(1, 60000);
+                stream.run(beforeMs, 0);
+                QVERIFY(stream.sinceShownMs() < 50);
+                stream.skip(gone);
+                stream.run(1500, 0);
+                QVERIFY2(stream.sinceShownMs() < 50,
+                         qPrintable(QStringLiteral("%1 packets gone after %2 ms: nothing for %3 ms")
+                                        .arg(gone).arg(beforeMs).arg(stream.sinceShownMs())));
+                QVERIFY2(stream.wrong().isEmpty(), qPrintable(stream.wrong()));
+            }
+        }
+    }
+
+    void receiverAlwaysComesBack() {
+        // Whatever a bad link does, the picture is back soon after it is good
+        // again, and what shows is whole all along.
+        for (quint32 seed = 1; seed <= 400; ++seed) {
+            QRandomGenerator random(seed);
+            LossyStream stream(seed, uint16_t(random.bounded(65536)));
+            stream.run(500, 0);
+            for (int burst = 0; burst < 6; ++burst) {
+                const double loss = random.bounded(3) == 0 ? 1.0 : random.generateDouble() * 0.8;
+                const int ms = random.bounded(20, 700);
+                stream.run(ms, loss);
+                stream.run(1500, 0);
+                QVERIFY2(stream.sinceShownMs() < 100,
+                         qPrintable(QStringLiteral("seed %1, burst %2 (%3 ms, %4% lost): nothing for %5 ms after it")
+                                        .arg(seed).arg(burst).arg(ms).arg(loss * 100, 0, 'f', 0)
+                                        .arg(stream.sinceShownMs())));
+                QVERIFY2(stream.wrong().isEmpty(),
+                         qPrintable(QStringLiteral("seed %1: %2").arg(seed).arg(stream.wrong())));
+            }
+        }
+    }
+
+    void receiverCatchesUpOnAStillScreen() {
+        // The screen stops changing while the link is bad: the last picture
+        // shows all the same once it is good, though none comes after it.
+        for (quint32 seed = 1; seed <= 400; ++seed) {
+            QRandomGenerator random(seed);
+            LossyStream stream(seed, uint16_t(random.bounded(65536)));
+            stream.run(500, 0);
+            const double loss = random.generateDouble();
+            stream.run(random.bounded(10, 300), loss);
+            stream.holdStill(true);
+            stream.run(random.bounded(0, 100), loss);
+            stream.run(2000, 0);
+            QVERIFY2(stream.upToDate(),
+                     qPrintable(QStringLiteral("seed %1 (%2% lost): out of date for %3 ms")
+                                    .arg(seed).arg(loss * 100, 0, 'f', 0).arg(stream.sinceShownMs())));
+            QVERIFY2(stream.wrong().isEmpty(), qPrintable(stream.wrong()));
+        }
     }
 
     void transportFeedbackReportsArrivals() {
@@ -1543,6 +1798,37 @@ private slots:
         QCOMPARE(connection.session()->stats().video.keyframes, 1u);
         connection.session()->requestKeyframe();
         QTRY_COMPARE(connection.session()->stats().video.keyframes, 2u);
+        connection.stop();
+    }
+
+    void aSessionWhosePicturesStayLostStartsOver() {
+        // The host says it sends pictures, and none show, whatever is asked
+        // for: the viewer starts over by itself, and the picture is back.
+        auto sources = std::make_shared<int>(0);
+        HostServer::Hooks hooks = testHooks(std::make_shared<Received>());
+        hooks.source = [sources](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
+            return ++*sources == 1 ? std::make_unique<PatternSource>(request, nullptr, 30)
+                                   : std::make_unique<PatternSource>(request);
+        };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        QSignalSpy ended(&connection, &Connection::ended);
+        Connection::Options options;
+        options.display = "TEST-1";
+        options.codec = CodecChoice::H264;
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.link(), LinkWatch::Status::PictureLost, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Reconnecting, 7000);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        QCOMPARE(*sources, 2);
+        const quint64 shown = decoder.stats().decoded;
+        QTRY_VERIFY(decoder.stats().decoded > shown + 10);
+        QCOMPARE(connection.link(), LinkWatch::Status::Fine);
+        QVERIFY2(ended.isEmpty(), qPrintable(ended.value(0).value(0).toString()));
         connection.stop();
     }
 

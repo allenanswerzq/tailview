@@ -11,6 +11,9 @@ namespace {
 constexpr int kLinkCheckMs = 250;
 // A keyframe asked for because pictures went missing, at most this often.
 constexpr int kKeyframeAskMs = 1000;
+// Pictures that stay lost this long, keyframes asked for all the while, won't
+// come back by asking: the session starts over.
+constexpr int kStayLostMs = 5000;
 
 } // namespace
 
@@ -96,6 +99,7 @@ void Session::openAgain() {
     m_watchdogStrikes = 0;
     m_watch.reset();
     m_stallEndedMs = -1;
+    m_lostSinceMs = -1;
     m_pictureSize = {};
     m_screenAskedMs = -1;
     m_openedMs = now();
@@ -190,7 +194,12 @@ void Session::watchLink() {
         return;
     const qint64 now = this->now();
     const Stats stats = this->stats();
-    m_watch.video(m_decoder ? m_decoder->stats().decoded : 0, stats.video.packets, stats.video.lost, now);
+    const VideoDecoder::Stats decoded = m_decoder ? m_decoder->stats() : VideoDecoder::Stats();
+    m_watch.video(decoded.decoded, stats.video.packets, stats.video.lost, now);
+    if (decoded.decoded != m_shown) {
+        m_shown = decoded.decoded;
+        m_lostSinceMs = -1;
+    }
     const LinkWatch::Status status = m_watch.status(now);
     if (status != m_link) {
         const LinkWatch::Beat &beat = m_watch.lastBeat();
@@ -240,8 +249,22 @@ void Session::watchLink() {
             say(QStringLiteral("%1 beats missed: starting over").arg(m_watch.silenceMs(now) / std::max(1, m_watch.lastBeat().everyMs)));
             retry(tr("The connection stalled."));
         }
-    } else if (status == LinkWatch::Status::PictureLost
-               && (m_lastKeyframeAskMs < 0 || now - m_lastKeyframeAskMs >= kKeyframeAskMs)) {
-        askForKeyframe(QStringLiteral("pictures the host sent never showed"));
+    } else if (status == LinkWatch::Status::PictureLost) {
+        if (m_lostSinceMs < 0)
+            m_lostSinceMs = now;
+        if (now - m_lostSinceMs >= kStayLostMs) {
+            say(QStringLiteral("Still no picture after %1 ms; in all, %2 packets came and %3 were lost, making %4 whole "
+                               "pictures (%5 keyframes); %6 were decoded and %7 couldn't be")
+                    .arg(now - m_lostSinceMs)
+                    .arg(stats.video.packets)
+                    .arg(stats.video.lost)
+                    .arg(stats.video.frames)
+                    .arg(stats.video.keyframes)
+                    .arg(decoded.decoded)
+                    .arg(decoded.failed));
+            retry(tr("No picture arrived from the host."));
+        } else if (m_lastKeyframeAskMs < 0 || now - m_lastKeyframeAskMs >= kKeyframeAskMs) {
+            askForKeyframe(QStringLiteral("pictures the host sent never showed"));
+        }
     }
 }
