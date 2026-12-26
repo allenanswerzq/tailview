@@ -112,6 +112,8 @@ protected:
     // Goes up with every try, so an answer to an earlier one is known.
     int m_generation = 0;
     int m_attempts = 0;
+    // When a session that showed pictures broke off, or -1.
+    qint64 m_brokeMs = -1;
     bool m_hasPicture = false;
     qint64 m_openedMs = 0;
     // The screen last asked for, and when.

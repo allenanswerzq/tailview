@@ -10,7 +10,10 @@
 #include <QString>
 #include <QStringList>
 
+class QObject;
+
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 struct EncodingGpu {
@@ -38,12 +41,14 @@ struct EncodingGpu {
     QJsonObject toJson() const;
     static EncodingGpu fromJson(const QJsonObject &object);
 
-    // Those of these render nodes that encode, in the same order; with none
-    // named, every one there is, in the order to prefer them. Each has encoded
-    // a small picture from a buffer like the screen's, so a driver that only
-    // says it can isn't believed. A process of its own finds out, as some
-    // drivers never give back the memory they take, or crash.
-    static QList<EncodingGpu> find(const QStringList &renderNodes);
+    using Found = std::function<void(const QList<EncodingGpu> &gpus)>;
+    // Hands done those of these render nodes that encode, in the same order;
+    // with none named, every one there is, in the order to prefer them. Each
+    // has encoded a small picture from a buffer like the screen's, so a driver
+    // that only says it can isn't believed. A process of its own finds out, as
+    // some drivers never give back the memory they take, or crash, and a card
+    // asleep takes seconds to wake. It stops looking when context goes.
+    static void find(const QStringList &renderNodes, QObject *context, Found done);
 };
 
 // tailview gpus: that process. Prints what it found as JSON.

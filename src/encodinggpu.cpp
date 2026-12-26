@@ -4,8 +4,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QTimer>
 
 #include <cstdio>
+#include <functional>
 
 #include <fcntl.h>
 #include <gbm.h>
@@ -82,22 +84,41 @@ EncodingGpu tryOut(const QString &node) {
     return gpu;
 }
 
-// Has another process try these GPUs, or every one; false when it came to
-// grief over them.
-bool askAnother(const QStringList &renderNodes, QList<EncodingGpu> *found) {
-    QProcess process;
-    process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    process.start(QStringLiteral("/proc/self/exe"), QStringList(QStringLiteral("gpus")) + renderNodes);
-    if (!process.waitForFinished(kFindLimitMs) || process.exitStatus() != QProcess::NormalExit
-        || process.exitCode() != 0) {
-        process.kill();
-        process.waitForFinished();
-        return false;
-    }
-    for (const QJsonValue &gpu : QJsonDocument::fromJson(process.readAllStandardOutput()).array())
-        if (const EncodingGpu one = EncodingGpu::fromJson(gpu.toObject()); !one.codecs.isEmpty())
-            found->append(one);
-    return true;
+// Has another process try these GPUs, or every one; done gets false when it
+// came to grief over them.
+void askAnother(const QStringList &renderNodes, QObject *context,
+                std::function<void(bool ok, const QList<EncodingGpu> &found)> done) {
+    auto *process = new QProcess(context);
+    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    const auto finish = [process, done](bool ok) {
+        process->disconnect();
+        process->deleteLater();
+        QList<EncodingGpu> found;
+        if (ok)
+            for (const QJsonValue &gpu : QJsonDocument::fromJson(process->readAllStandardOutput()).array())
+                if (const EncodingGpu one = EncodingGpu::fromJson(gpu.toObject()); !one.codecs.isEmpty())
+                    found.append(one);
+        done(ok, found);
+    };
+    QObject::connect(process, &QProcess::finished, process, [finish](int code, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit && code == 0);
+    });
+    QObject::connect(process, &QProcess::errorOccurred, process, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finish(false);
+    });
+    QTimer::singleShot(kFindLimitMs, process, &QProcess::kill);
+    process->start(QStringLiteral("/proc/self/exe"), QStringList(QStringLiteral("gpus")) + renderNodes);
+}
+
+// One after the other, each in a process of its own.
+void askEach(QStringList renderNodes, QObject *context, const QList<EncodingGpu> &before, EncodingGpu::Found done) {
+    if (renderNodes.isEmpty())
+        return done(before);
+    const QString node = renderNodes.takeFirst();
+    askAnother({node}, context, [renderNodes, context, before, done](bool, const QList<EncodingGpu> &found) {
+        askEach(renderNodes, context, before + found, done);
+    });
 }
 
 } // namespace
@@ -154,16 +175,14 @@ EncodingGpu EncodingGpu::fromJson(const QJsonObject &object) {
     return gpu;
 }
 
-QList<EncodingGpu> EncodingGpu::find(const QStringList &renderNodes) {
-    QList<EncodingGpu> found;
-    if (askAnother(renderNodes, &found))
-        return found;
-    // One of them crashed its driver, or hung: each by itself, then, so the
-    // others still count.
-    found.clear();
-    for (const QString &node : renderNodes.isEmpty() ? gpus::all() : renderNodes)
-        askAnother({node}, &found);
-    return found;
+void EncodingGpu::find(const QStringList &renderNodes, QObject *context, Found done) {
+    askAnother(renderNodes, context, [renderNodes, context, done](bool ok, const QList<EncodingGpu> &found) {
+        if (ok)
+            return done(found);
+        // One of them crashed its driver, or hung: each by itself, then, so
+        // the others still count.
+        askEach(renderNodes.isEmpty() ? gpus::all() : renderNodes, context, {}, done);
+    });
 }
 
 int runGpus(const QStringList &arguments) {

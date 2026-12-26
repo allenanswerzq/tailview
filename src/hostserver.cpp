@@ -14,6 +14,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <utility>
 
 #include "heap.h"
 #include "hostsession.h"
@@ -257,7 +258,21 @@ void HostServer::readRequest(QTcpSocket *socket) {
     });
 }
 
+void HostServer::setCodecs(const QStringList &codecs, const QMap<QString, QSize> &limits) {
+    m_hooks.codecs = codecs;
+    m_hooks.limits = limits;
+    for (const auto &ask : std::exchange(m_waiting, {}))
+        ask();
+}
+
 void HostServer::route(QTcpSocket *socket, const Request &request) {
+    if (m_hooks.codecs.isEmpty()) {
+        m_waiting.push_back([this, guard = QPointer<QTcpSocket>(socket), request] {
+            if (guard)
+                route(guard, request);
+        });
+        return;
+    }
     if (request.path == QLatin1String("/api/status")) {
         if (request.method != "GET")
             return respondError(socket, 405, QStringLiteral("Only GET."));

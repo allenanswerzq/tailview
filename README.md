@@ -9,7 +9,8 @@ Tailview shows another computer's screen in a window of its own and lets you wor
 Run `tailview host` inside the desktop session of the computer to share. It prints what it shares:
 
 ```
-Sharing DP-1 3840×2160 on port 7450 as studio, in H265 and H264 encoded on /dev/dri/renderD128 (VA-API).
+Sharing DP-1 3840×2160 on port 7450 as studio.
+Encoding H265 and H264 on /dev/dri/renderD128 (VA-API).
 ```
 
 To share from login on, run it as a systemd user service, in `~/.config/systemd/user/tailview-host.service`:

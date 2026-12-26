@@ -2,6 +2,8 @@
 
 #include <QMetaEnum>
 
+#include <algorithm>
+
 #include "log.h"
 #include "videodecoder.h"
 
@@ -14,6 +16,11 @@ constexpr int kKeyframeAskMs = 1000;
 // Pictures that stay lost this long, keyframes asked for all the while, won't
 // come back by asking: the session starts over.
 constexpr int kStayLostMs = 5000;
+// A session that worked tries this long to come back: its host may be
+// restarting. One that never did gives up after a few tries.
+constexpr int kComeBackMs = 60000;
+constexpr int kTries = 3;
+constexpr int kLongestWaitMs = 2000;
 
 } // namespace
 
@@ -53,6 +60,7 @@ Session::Session(VideoDecoder *decoder, QObject *parent) : QObject(parent), m_de
             return;
         m_hasPicture = true;
         m_attempts = 0;
+        m_brokeMs = -1;
         m_watchdog.stop();
         say(QStringLiteral("First picture, %1, %2 ms after asking").arg(sizeText(size)).arg(now() - m_openedMs));
         firstPicture();
@@ -72,6 +80,7 @@ void Session::start(const QUrl &host, const Options &options) {
     m_host = host;
     m_options = options;
     m_attempts = 0;
+    m_brokeMs = -1;
     say(m_options.screen.isValid() ? QStringLiteral("Watching a screen of its own, %1 at scale %2")
                                          .arg(sizeText(m_options.screen.pixels))
                                          .arg(m_options.screen.scale)
@@ -112,7 +121,9 @@ void Session::retry(const QString &why, bool counts) {
     say(QStringLiteral("Starting over%1: %2")
             .arg(counts ? QStringLiteral(" (attempt %1)").arg(m_attempts + 1) : QString(),
                  why.isEmpty() ? QStringLiteral("the host's displays changed") : why));
-    if (counts && ++m_attempts > 3) {
+    if (m_state == State::Streaming)
+        m_brokeMs = now();
+    if (counts && ++m_attempts > kTries && (m_brokeMs < 0 || now() - m_brokeMs > kComeBackMs)) {
         finish(why);
         return;
     }
@@ -121,7 +132,7 @@ void Session::retry(const QString &why, bool counts) {
     m_screenPending = false;
     retire(false);
     setState(State::Reconnecting);
-    m_retry.start(counts ? 400 * m_attempts : 0);
+    m_retry.start(counts ? std::min(400 * m_attempts, kLongestWaitMs) : 0);
 }
 
 void Session::finish(const QString &reason) {

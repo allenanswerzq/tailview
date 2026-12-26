@@ -20,6 +20,7 @@
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "hostparts.h"
 #include "screenspec.h"
@@ -82,6 +83,7 @@ public:
     // encodes, and what makes a viewer's video and takes its input.
     struct Hooks {
         std::function<QList<DisplayInfo>()> displays;
+        // Empty while the host still finds out: what viewers ask waits.
         QStringList codecs;
         // The largest picture each codec's encoder takes, where it says.
         QMap<QString, QSize> limits;
@@ -103,6 +105,8 @@ public:
     ~HostServer() override;
 
     bool listen(QString *error);
+    // The host found out what this computer encodes: answers what waited.
+    void setCodecs(const QStringList &codecs, const QMap<QString, QSize> &limits);
     quint16 port() const;
     QString name() const { return m_options.name; }
     int sessionCount() const { return int(m_sessions.size()); }
@@ -149,6 +153,8 @@ private:
     QTcpServer m_server;
     TailnetGuard *m_guard = nullptr;
     QList<HostSession *> m_sessions;
+    // What viewers asked before the codecs were known.
+    std::vector<std::function<void()>> m_waiting;
     // The latest offer from each viewer, so one overtaken while its screen
     // was being made gives the screen back.
     QHash<QString, int> m_offers;

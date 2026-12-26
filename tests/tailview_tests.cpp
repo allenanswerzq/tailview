@@ -1832,6 +1832,38 @@ private slots:
         connection.stop();
     }
 
+    void aSessionOutlastsItsHostRestarting() {
+        // Longer than a viewer who never got in would keep asking.
+        const HostServer::Hooks hooks = testHooks(std::make_shared<Received>());
+        auto server = std::make_unique<HostServer>(loopback(true), hooks);
+        QVERIFY(server->listen(nullptr));
+        HostServer::Options again = loopback(true);
+        again.port = server->port();
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        QSignalSpy ended(&connection, &Connection::ended);
+        Connection::Options options;
+        options.display = "TEST-1";
+        options.codec = CodecChoice::H264;
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(again.port)), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        server.reset();
+        QTest::qWait(8000);
+        QCOMPARE(connection.state(), Connection::State::Reconnecting);
+        // Back up, but still finding out what it encodes: the viewer waits.
+        HostServer::Hooks early = hooks;
+        early.codecs.clear();
+        server = std::make_unique<HostServer>(again, early);
+        QVERIFY(server->listen(nullptr));
+        QTest::qWait(2500);
+        QCOMPARE(connection.state(), Connection::State::Reconnecting);
+        server->setCodecs(hooks.codecs, {});
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 10000);
+        QVERIFY2(ended.isEmpty(), qPrintable(ended.value(0).value(0).toString()));
+        connection.stop();
+    }
+
     void theHostsBeatsReachTheViewer() {
         auto received = std::make_shared<Received>();
         auto locked = std::make_shared<std::atomic<int>>(0);
