@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.13 LANGUAGES C CXX)
+project(tailview VERSION 0.1.14 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -70,6 +70,21 @@ FetchContent_Declare(libdatachannel
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(libdatachannel)
 
+# A GPU that VA-API can't encode on does it through Vulkan, with a shader that
+# turns the screen into video's colors. Only the headers are needed: the
+# library is opened when there is one.
+FetchContent_Declare(vulkan_headers
+  GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+  GIT_TAG v1.4.372
+  GIT_SHALLOW TRUE
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(vulkan_headers)
+find_program(GLSLANG glslang REQUIRED)
+set(shader ${CMAKE_BINARY_DIR}/nv12-shader.h)
+add_custom_command(OUTPUT ${shader}
+  COMMAND ${GLSLANG} -V --quiet --target-env vulkan1.3 --vn nv12_shader -o ${shader} ${CMAKE_SOURCE_DIR}/src/nv12.comp
+  DEPENDS src/nv12.comp)
+
 # What runs on an Android device: scrcpy's own server, as its release has it.
 # It is copied there for as long as it is watched, so it goes in the binary.
 set(SCRCPY_VERSION 5.2)
@@ -84,11 +99,12 @@ file(DOWNLOAD
 # compiles once and a new file in src/ needs no line here.
 file(GLOB tailview_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM tailview_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
-add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources})
+add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources} ${shader})
 target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
 target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
-  PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic)
+  PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic
+  Vulkan::Headers ${CMAKE_DL_LIBS})
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 target_compile_definitions(tailview_core PUBLIC
   TAILVIEW_VERSION="${PROJECT_VERSION}" SCRCPY_VERSION="${SCRCPY_VERSION}")

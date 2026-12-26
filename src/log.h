@@ -8,10 +8,14 @@
 
 #include <QString>
 
+#include <functional>
+
 namespace Log {
 
 // Starts the record; name is "viewer" or "host".
 void open(const QString &name);
+// Hands every line to someone else instead, for a process of the host's.
+void pass(std::function<void(const QString &text)> to);
 // One line. From any thread.
 void line(const QString &text);
 // Where the record is, or empty before open().

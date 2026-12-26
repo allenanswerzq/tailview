@@ -1,12 +1,20 @@
 #include "gpus.h"
 
 #include <QDir>
+#include <QHash>
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 #include <wayland-client.h>
 #include <xf86drm.h>
 
@@ -45,6 +53,71 @@ QStringList nodes() {
     for (const QString &name : QDir("/dev/dri").entryList({"renderD*"}, QDir::System, QDir::Name))
         paths << "/dev/dri/" + name;
     return paths;
+}
+
+struct About {
+    QString name;
+    bool card = false;
+};
+
+// Every maker's driver tells Vulkan the same way what its GPU is, so that is
+// who to ask. By render node; empty on a computer without Vulkan.
+QHash<QString, About> askVulkan() {
+    QHash<QString, About> found;
+    void *library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!library)
+        return found;
+    const auto find = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"));
+    const auto create =
+        find ? reinterpret_cast<PFN_vkCreateInstance>(find(nullptr, "vkCreateInstance")) : nullptr;
+    VkApplicationInfo app = {};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.pApplicationInfo = &app;
+    VkInstance instance = VK_NULL_HANDLE;
+    if (create && create(&info, nullptr, &instance) == VK_SUCCESS) {
+        const auto list =
+            reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(find(instance, "vkEnumeratePhysicalDevices"));
+        const auto describe =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(find(instance, "vkGetPhysicalDeviceProperties2"));
+        uint32_t count = 0;
+        std::vector<VkPhysicalDevice> devices;
+        if (list(instance, &count, nullptr) == VK_SUCCESS) {
+            devices.resize(count);
+            if (list(instance, &count, devices.data()) < VK_SUCCESS)
+                count = 0;
+            devices.resize(count);
+        }
+        for (VkPhysicalDevice device : devices) {
+            VkPhysicalDeviceDrmPropertiesEXT node = {};
+            node.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 about = {};
+            about.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            about.pNext = &node;
+            describe(device, &about);
+            if (!node.hasRender)
+                continue;
+            for (const QString &path : nodes()) {
+                struct stat file = {};
+                if (stat(path.toUtf8().constData(), &file) == 0
+                    && file.st_rdev == makedev(unsigned(node.renderMajor), unsigned(node.renderMinor)))
+                    found.insert(path, {QString::fromUtf8(about.properties.deviceName),
+                                        about.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU});
+            }
+        }
+        reinterpret_cast<PFN_vkDestroyInstance>(find(instance, "vkDestroyInstance"))(instance, nullptr);
+    }
+    dlclose(library);
+    return found;
+}
+
+// With a single GPU there is nothing to choose, so nothing to ask: the drivers
+// would stay in memory for it.
+const QHash<QString, About> &described() {
+    static const QHash<QString, About> found = nodes().size() > 1 ? askVulkan() : QHash<QString, About>();
+    return found;
 }
 
 QString ask() {
@@ -99,4 +172,14 @@ QStringList gpus::all() {
         paths.prepend(first);
     }
     return paths;
+}
+
+QStringList gpus::cardsFirst() {
+    QStringList paths = all();
+    std::stable_partition(paths.begin(), paths.end(), [](const QString &path) { return described().value(path).card; });
+    return paths;
+}
+
+QString gpus::name(const QString &node) {
+    return described().value(node).name;
 }

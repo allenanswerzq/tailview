@@ -22,6 +22,7 @@ qint64 written = 0;
 // systemd stamps each line in the journal itself.
 bool journal = false;
 QtMessageHandler qtHandler = nullptr;
+std::function<void(const QString &)> passed;
 
 QString folder() {
     QString state = qEnvironmentVariable("XDG_STATE_HOME");
@@ -55,6 +56,8 @@ void reopen() {
 }
 
 void write(const QString &text) {
+    if (passed)
+        return passed(text);
     const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
     const QByteArray stamped = (stamp + ' ' + text + '\n').toUtf8();
     std::lock_guard lock(mutex);
@@ -100,8 +103,13 @@ void open(const QString &name) {
     qtHandler = qInstallMessageHandler(qtMessage);
 }
 
+void pass(std::function<void(const QString &)> to) {
+    passed = std::move(to);
+    qtHandler = qInstallMessageHandler(qtMessage);
+}
+
 void line(const QString &text) {
-    {
+    if (!passed) {
         std::lock_guard lock(mutex);
         if (filePath.isEmpty())
             return;

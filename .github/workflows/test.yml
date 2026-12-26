@@ -28,7 +28,7 @@ jobs:
         run: |
           pacman -S --noconfirm --needed base-devel cmake dbus \
             qt6-base qt6-declarative qt6-wayland qt6-svg \
-            ffmpeg x264 x265 libdrm mesa libxkbcommon wayland wayland-protocols openssl ttf-dejavu
+            ffmpeg x264 x265 glslang libdrm mesa libxkbcommon wayland wayland-protocols openssl ttf-dejavu
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so the test that the hosts file is private needs an ordinary user; and the container generates no locale.

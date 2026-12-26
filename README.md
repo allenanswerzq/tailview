@@ -9,7 +9,7 @@ Tailview shows another computer's screen in a window of its own and lets you wor
 Run `tailview host` inside the desktop session of the computer to share. It prints what it shares:
 
 ```
-Sharing DP-1 3840×2160 on port 7450 as studio, in H265 and H264 from /dev/dri/renderD128.
+Sharing DP-1 3840×2160 on port 7450 as studio, in H265 and H264 encoded on /dev/dri/renderD128 (VA-API).
 ```
 
 To share from login on, run it as a systemd user service, in `~/.config/systemd/user/tailview-host.service`:
@@ -32,7 +32,7 @@ Then `systemctl --user enable --now tailview-host`.
 
 The host listens on port 7450. For each request it asks `tailscale whois` who is calling, and answers only devices of the account its own computer is signed in to; anyone else, including the local network, gets a 403 saying why. The answer is kept for ten minutes, so a device removed from the account is turned away within ten minutes. `tailview host --help` lists its options: another port, one address to listen on, the name viewers see, and which GPU encodes.
 
-A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API, and the `tailscale` command. With several GPUs, it encodes on the one the desktop draws on, or on the first other one that can; `--render-node` names one instead.
+A host needs a wlroots desktop such as Hyprland, which lets programs copy the screen and type and point on it, a GPU that encodes H.265 or H.264 through VA-API or Vulkan, and the `tailscale` command. With several GPUs, it encodes on a dedicated card, like an NVIDIA one, before the one built into the processor, whichever of them draws the desktop. When the card can't, say because a language model fills its memory, that session goes on with the next one. `--render-node` names one instead, and `tailview gpus` tries each one and prints what it encodes.
 
 Viewers' keys are typed on a keyboard the host makes in the kernel, through `/dev/uinput`, so a key remapper on the host, such as Kanata or keyd, maps them as it maps the host's own keys. Most systems let only root make one. This udev rule, in `/etc/udev/rules.d/70-tailview-uinput.rules`, lets the person at the screen make one too, as Steam's rule does for game controllers:
 
@@ -122,8 +122,9 @@ The two sides speak WebRTC. The viewer posts an offer to the host's `/api/offer`
 On the host, the screen goes from the compositor to the network without the CPU touching a pixel:
 
 - The compositor copies each changed frame into a GPU buffer (wlr-screencopy into a dmabuf), with the pointer drawn in.
-- VA-API scales it to fit the viewer's screen, converts it to YUV, and encodes it as H.265 or H.264. Tailview tries the GPU's fixed-function encoder first, which keeps up with a 60 Hz screen where the shader-assisted one does a third of that, and falls back on GPUs without one.
+- The GPU scales it to fit the viewer's screen, converts it to YUV, and encodes it as H.265 or H.264: through VA-API, or through Vulkan where VA-API doesn't encode, as on NVIDIA's cards. A card reads the copy straight from the memory of the GPU that draws the desktop, so the CPU never touches a pixel. With VA-API, Tailview tries the GPU's fixed-function encoder first, which keeps up with a 60 Hz screen where the shader-assisted one does a third of that, and falls back on GPUs without one.
 - When encoding takes longer than a frame, the next copy starts while the current frame encodes.
+- Each viewer's copying and encoding runs in a process of its own (`tailview screen`), since a graphics driver keeps the memory it took until its process ends: NVIDIA's keeps over a hundred megabytes. When a driver crashes, the host starts that process again on the next GPU, and the viewer stays connected.
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
 - Keys arrive as physical key codes. The host types them on a kernel keyboard of its own for each viewer, which its key remapper and its layout treat as one more keyboard. Without access to `/dev/uinput`, it types them on a virtual keyboard that carries the desktop's own keymap, so the layout still decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
 - The host's pointer follows the viewer's only when the viewer's moves. A shortcut that gives another window the keys takes the desktop's pointer along; a viewer that repeated where its own rests would bring it back, and on a desktop where the keys follow the pointer, the keys with it. After a key, and when the focus or the screens change, the host asks Hyprland where its pointer is and tells the viewer if the desktop moved it.
@@ -145,7 +146,7 @@ On an Android device runs the server of [scrcpy](https://github.com/Genymobile/s
 
 Wireless debugging listens on a port Android picks anew each time and announces only on the local network, where a tailnet can't hear it. So Tailview tries 5555 and the port that worked last, and then knocks on every port Android picks from, 30000 to 61000, which takes three to seven seconds, and longer when the device is asleep. The port that takes the pairing code is found the same way.
 
-On a MacBook with Intel Iris Plus graphics, the first picture shows 300 to 550 ms after Return, the host encodes a 2560×1600 frame in about 21 ms, and the viewer decodes a 4K H.265 frame in about 5 ms. A host with a Radeon 610M streams a 1080p screen that never stops changing at about 57 fps, and a 4K one at 30.
+On a MacBook with Intel Iris Plus graphics, the first picture shows 300 to 550 ms after Return, the host encodes a 2560×1600 frame in about 21 ms, and the viewer decodes a 4K H.265 frame in about 5 ms. A host with a Radeon 610M streams a 1080p screen that never stops changing at about 57 fps, and a 4K one at 30. A GeForce RTX 5070 encodes a 2544×1528 screen drawn by the GPU in the processor in about 5 ms a frame, other work on the card or not.
 
 ## Probe
 
@@ -176,7 +177,7 @@ The last line puts Tailview in the app launcher for your user.
 
 - No sound, clipboard, or file transfer, for computers and Android devices alike.
 - The viewer is this app only; there is no browser or phone viewer.
-- Computers have to run Linux. Sharing also needs a wlroots desktop such as Hyprland and a VA-API encoder, so a GNOME or KDE computer can watch but can't share.
+- Computers have to run Linux. Sharing also needs a wlroots desktop such as Hyprland and a GPU that encodes through VA-API or Vulkan, so a GNOME or KDE computer can watch but can't share.
 - On a computer, a screen of the viewer's own needs Hyprland; other wlroots desktops share their real displays only. Hyprland before 0.57 is spoken to with keywords, which hasn't been tried.
 - While someone watches a screen, other programs on the host that copy it also see the windows a rule keeps out of screen captures. Panels and menus with such a rule (layers) stay black.
 - The pointer is part of the picture, so it moves at the picture's pace, one round trip behind your hand.

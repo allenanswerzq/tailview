@@ -16,12 +16,14 @@
 #include <cstring>
 
 #include "backend.h"
+#include "encodinggpu.h"
 #include "heap.h"
 #include "host.h"
 #include "log.h"
 #include "probe.h"
 #include "remoteinput.h"
 #include "remotepicture.h"
+#include "screenprocess.h"
 #include "theme.h"
 #include "windowfit.h"
 #include "translator.h"
@@ -37,6 +39,18 @@ int main(int argc, char *argv[]) {
         QStringList arguments = app.arguments();
         arguments.removeAt(1);
         return runHost(arguments);
+    }
+    if (!std::strcmp(command, "gpus")) {
+        QCoreApplication app(argc, argv);
+        app.setApplicationName("tailview");
+        app.setApplicationVersion(TAILVIEW_VERSION);
+        QStringList arguments = app.arguments();
+        arguments.removeAt(1);
+        return runGpus(arguments);
+    }
+    if (!std::strcmp(command, "screen")) {
+        QCoreApplication app(argc, argv);
+        return runScreen();
     }
 
     // A command in the terminal needs no display: start Qt without one.
@@ -58,6 +72,7 @@ int main(int argc, char *argv[]) {
         std::printf("usage: tailview            opens the viewer\n"
                     "       tailview host       shares this computer's screens with your other computers\n"
                     "                           (tailview host --help for its options)\n"
+                    "       tailview gpus       tries which of this computer's GPUs encode, and prints what it found\n"
                     "       tailview probe URL  watches a host's display without a window and prints the numbers\n"
                     "                           (tailview probe --help for its options)\n");
         return 0;

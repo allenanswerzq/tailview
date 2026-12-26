@@ -18,7 +18,9 @@
 
 #include <drm_fourcc.h>
 
+#include "gpubuffer.h"
 #include "linux-dmabuf-v1-client-protocol.h"
+#include "log.h"
 #include "videoencoder.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
@@ -46,16 +48,13 @@ struct ScreenSource::Private {
         int y = 0;
     };
     struct Slot {
-        gbm_bo *bo = nullptr;
-        int fd = -1;
+        GpuBuffer memory;
         wl_buffer *buffer = nullptr;
-        uint32_t offset = 0;
-        uint32_t stride = 0;
-        uint64_t modifier = DRM_FORMAT_MOD_INVALID;
     };
 
     StreamRequest request;
-    QString renderNode;
+    // The first is the one in use.
+    QList<EncodingGpu> gpus;
     Sink sink;
 
     wl_display *display = nullptr;
@@ -63,6 +62,8 @@ struct ScreenSource::Private {
     zwlr_screencopy_manager_v1 *screencopy = nullptr;
     uint32_t screencopyVersion = 0;
     zwp_linux_dmabuf_v1 *dmabuf = nullptr;
+    // How the desktop lets a buffer lie in memory, by format.
+    QHash<uint32_t, std::vector<uint64_t>> layouts;
     std::vector<std::unique_ptr<Output>> outputs;
     Output *target = nullptr;
 
@@ -82,6 +83,7 @@ struct ScreenSource::Private {
     int frameSlot = -1;
 
     VideoEncoder encoder;
+    uint32_t encoderFormat = 0;
     bool encoderFlipped = false;
     std::vector<uint8_t> encoded;
 
@@ -119,6 +121,7 @@ struct ScreenSource::Private {
         } else if (kind == zwp_linux_dmabuf_v1_interface.name && version >= 3) {
             self->dmabuf = static_cast<zwp_linux_dmabuf_v1 *>(
                 wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3));
+            zwp_linux_dmabuf_v1_add_listener(self->dmabuf, &dmabufListener, self);
         }
     }
     static void globalRemove(void *data, wl_registry *, uint32_t name) {
@@ -129,6 +132,12 @@ struct ScreenSource::Private {
         }
     }
     static constexpr wl_registry_listener registryListener = {global, globalRemove};
+
+    static void dmabufFormat(void *, zwp_linux_dmabuf_v1 *, uint32_t) {}
+    static void dmabufModifier(void *data, zwp_linux_dmabuf_v1 *, uint32_t format, uint32_t high, uint32_t low) {
+        static_cast<Private *>(data)->layouts[format].push_back(uint64_t(high) << 32 | low);
+    }
+    static constexpr zwp_linux_dmabuf_v1_listener dmabufListener = {dmabufFormat, dmabufModifier};
 
     // Outputs: only the name and position matter here.
     static void geometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char *,
@@ -194,14 +203,8 @@ struct ScreenSource::Private {
     }
 
     void freeSlots() {
-        for (Slot &slot : buffers) {
-            if (slot.buffer)
-                wl_buffer_destroy(slot.buffer);
-            if (slot.fd >= 0)
-                ::close(slot.fd);
-            if (slot.bo)
-                gbm_bo_destroy(slot.bo);
-        }
+        for (Slot &slot : buffers)
+            wl_buffer_destroy(slot.buffer);
         buffers.clear();
         slotFormat = 0;
         slotSize = {};
@@ -211,29 +214,62 @@ struct ScreenSource::Private {
         if (!buffers.empty() && slotFormat == format && slotSize == size)
             return true;
         freeSlots();
+        // Laid out in a way both the desktop and the encoder know.
+        const std::vector<uint64_t> &desktops = layouts[format];
+        std::vector<uint64_t> shared;
+        for (const uint64_t layout : gpus.first().layouts.value(format))
+            if (std::find(desktops.begin(), desktops.end(), layout) != desktops.end())
+                shared.push_back(layout);
         for (int i = 0; i < kSlots; ++i) {
             Slot slot;
-            // Linear, so every VA-API driver can read it as it is.
-            slot.bo = gbm_bo_create(gbm, uint32_t(size.width()), uint32_t(size.height()), format,
-                                    GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
-            if (!slot.bo) {
+            if (!slot.memory.make(gbm, format, size, shared)) {
                 freeSlots();
                 return false;
             }
-            slot.fd = gbm_bo_get_fd(slot.bo);
-            slot.offset = gbm_bo_get_offset(slot.bo, 0);
-            slot.stride = gbm_bo_get_stride(slot.bo);
-            slot.modifier = gbm_bo_get_modifier(slot.bo);
+            const ScreenBuffer &screen = slot.memory.screen();
             zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf);
-            zwp_linux_buffer_params_v1_add(params, slot.fd, 0, slot.offset, slot.stride, uint32_t(slot.modifier >> 32),
-                                           uint32_t(slot.modifier & 0xffffffff));
+            zwp_linux_buffer_params_v1_add(params, screen.fd, 0, screen.offset, screen.stride,
+                                           uint32_t(screen.modifier >> 32), uint32_t(screen.modifier & 0xffffffff));
             slot.buffer = zwp_linux_buffer_params_v1_create_immed(params, size.width(), size.height(), format, 0);
             zwp_linux_buffer_params_v1_destroy(params);
-            buffers.push_back(slot);
+            buffers.push_back(std::move(slot));
         }
         slotFormat = format;
         slotSize = size;
         return true;
+    }
+
+    // The memory of the GPU in use, for the desktop to copy the screen into.
+    bool openMemory() {
+        closeMemory();
+        drmFd = ::open(gpus.first().buffers.toUtf8().constData(), O_RDWR | O_CLOEXEC);
+        if (drmFd >= 0)
+            gbm = gbm_create_device(drmFd);
+        return gbm != nullptr;
+    }
+
+    void closeMemory() {
+        freeSlots();
+        if (gbm)
+            gbm_device_destroy(gbm);
+        gbm = nullptr;
+        if (drmFd >= 0)
+            ::close(drmFd);
+        drmFd = -1;
+    }
+
+    // The GPU in use won't encode: goes on with the next one there is.
+    void nextGpu(const QString &why) {
+        const QString left = gpus.takeFirst().describe();
+        dropFrame();
+        if (gpus.isEmpty() || !openMemory()) {
+            fail(why);
+            return;
+        }
+        Log::line(QStringLiteral("%1 won't encode this screen now, so %2 does: %3")
+                      .arg(left, gpus.first().describe(), why));
+        keyframe = true;
+        lastFrameUs = 0;
     }
 
     void copyInto() {
@@ -242,7 +278,7 @@ struct ScreenSource::Private {
             return;
         }
         if (!makeSlots(frameFormat, frameSize)) {
-            fail(QStringLiteral("The GPU can't make a buffer for a %1 × %2 screen.")
+            nextGpu(QStringLiteral("The GPU can't make a buffer for a %1 × %2 screen.")
                      .arg(frameSize.width())
                      .arg(frameSize.height()));
             return;
@@ -279,9 +315,8 @@ struct ScreenSource::Private {
         dueUs = std::max(dueUs + intervalUs, now + intervalUs / 2);
         // This copy, before the next one starts filling in what describes it.
         const QSize size = frameSize;
-        const uint32_t format = frameFormat;
         const bool flipped = frameFlipped;
-        const Slot slot = buffers[frameSlot];
+        const ScreenBuffer picture = buffers[frameSlot].memory.screen();
         // An encode still going when the next copy is due would hold it up:
         // ask first, so the compositor copies while the GPU encodes. The next
         // copy goes into another buffer.
@@ -289,31 +324,28 @@ struct ScreenSource::Private {
             capture();
             wl_display_flush(display);
         }
-        if (!encoder.isOpen() || encoder.sourceSize() != size || encoderFlipped != flipped) {
+        if (!encoder.isOpen() || encoder.sourceSize() != size || encoderFormat != picture.format
+            || encoderFlipped != flipped) {
             VideoEncoder::Settings settings;
             settings.codec = request.codec;
             settings.fps = request.fps;
             settings.maxSize = request.maxSize;
             QString error;
-            if (!encoder.openHardware(settings, renderNode, format, size, flipped, &error)) {
-                fail(error);
+            if (!encoder.openHardware(settings, gpus.first(), picture.format, size, flipped, &error)) {
+                nextGpu(error);
                 return;
             }
+            encoderFormat = picture.format;
             encoderFlipped = flipped;
             keyframe = true;
         }
-        ScreenBuffer picture;
-        picture.fd = slot.fd;
-        picture.format = format;
-        picture.modifier = slot.modifier;
-        picture.offset = slot.offset;
-        picture.stride = slot.stride;
-        picture.size = size;
         const bool key = keyframe.exchange(false);
         bool wasKey = false;
         encoded.clear();
         if (!encoder.encode(picture, key, now, encoded, &wasKey)) {
-            fail(encoder.lastError());
+            const QString why = encoder.lastError();
+            encoder.close();
+            nextGpu(why);
             return;
         }
         // How long encoding takes, smoothed.
@@ -372,7 +404,7 @@ struct ScreenSource::Private {
     void release() {
         encoder.close();
         dropFrame();
-        freeSlots();
+        closeMemory();
         if (screencopy)
             zwlr_screencopy_manager_v1_destroy(screencopy);
         if (dmabuf)
@@ -389,22 +421,19 @@ struct ScreenSource::Private {
         registry = nullptr;
         display = nullptr;
         target = nullptr;
-        if (gbm)
-            gbm_device_destroy(gbm);
-        gbm = nullptr;
-        if (drmFd >= 0)
-            ::close(drmFd);
-        drmFd = -1;
         if (wake >= 0)
             ::close(wake);
         wake = -1;
     }
 };
 
-ScreenSource::ScreenSource(const StreamRequest &request, const QString &renderNode)
+ScreenSource::ScreenSource(const StreamRequest &request, const QList<EncodingGpu> &gpus)
     : d(std::make_unique<Private>()) {
     d->request = request;
-    d->renderNode = renderNode;
+    const QString codec = request.codec == VideoCodec::H265 ? QStringLiteral("H265") : QStringLiteral("H264");
+    for (const EncodingGpu &gpu : gpus)
+        if (gpu.codecs.contains(codec))
+            d->gpus << gpu;
     d->intervalUs = 1000000 / std::clamp(request.fps, 1, 240);
 }
 
@@ -440,9 +469,10 @@ bool ScreenSource::start(Sink sink, QString *error) {
         d->target = d->outputs.front().get();
     if (!d->target)
         return fail(QStringLiteral("There is no display named %1 here.").arg(d->request.display));
-    d->drmFd = ::open(d->renderNode.toUtf8().constData(), O_RDWR | O_CLOEXEC);
-    if (d->drmFd < 0 || !(d->gbm = gbm_create_device(d->drmFd)))
-        return fail(QStringLiteral("Can't open the GPU at %1.").arg(d->renderNode));
+    if (d->gpus.isEmpty())
+        return fail(QStringLiteral("No GPU here encodes video that way."));
+    if (!d->openMemory())
+        return fail(QStringLiteral("Can't open the GPU at %1.").arg(d->gpus.first().buffers));
     d->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     d->thread = std::thread([this] { d->run(); });
     return true;

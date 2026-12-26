@@ -19,14 +19,13 @@
 #include "coveredwindows.h"
 #include "desktop.h"
 #include "desktopwatch.h"
-#include "gpus.h"
+#include "encodinggpu.h"
 #include "hostserver.h"
 #include "hyprland.h"
 #include "kernelkeyboard.h"
 #include "log.h"
 #include "pointerwatch.h"
-#include "screencapture.h"
-#include "videoencoder.h"
+#include "screenprocess.h"
 #include "virtualscreens.h"
 
 namespace {
@@ -113,7 +112,7 @@ int runHost(const QStringList &arguments) {
                                         QStringLiteral("What viewers call this computer (its host name)."),
                                         QStringLiteral("name"));
     const QCommandLineOption renderNodeOption(QStringLiteral("render-node"),
-                                              QStringLiteral("The GPU to encode on, like /dev/dri/renderD128 (the first that can, from the desktop's own)."),
+                                              QStringLiteral("The GPU to encode on, like /dev/dri/renderD128 (the first that can: a card before the one in the processor)."),
                                               QStringLiteral("path"));
     const QCommandLineOption localOption(QStringLiteral("allow-local"),
                                          QStringLiteral("Lets this computer's own loopback watch too, for tests."));
@@ -128,25 +127,14 @@ int runHost(const QStringList &arguments) {
         say(error);
         return 1;
     }
-    const QStringList gpusHere =
-        parser.isSet(renderNodeOption) ? QStringList(parser.value(renderNodeOption)) : gpus::all();
-    if (gpusHere.isEmpty()) {
-        say(QStringLiteral("There is no GPU here to encode video on."));
+    // The first encodes; the others stand by, for when it won't.
+    const QList<EncodingGpu> encoders =
+        EncodingGpu::find(parser.isSet(renderNodeOption) ? QStringList(parser.value(renderNodeOption)) : QStringList());
+    if (encoders.isEmpty()) {
+        say(QStringLiteral("No GPU here encodes H.265 or H.264, through VA-API or Vulkan."));
         return 1;
     }
-    // The first that encodes: not every GPU does.
-    QString renderNode;
-    QStringList codecs;
-    for (const QString &gpu : gpusHere) {
-        codecs = VideoEncoder::hardwareCodecs(gpu);
-        if (!codecs.isEmpty()) {
-            renderNode = gpu;
-            break;
-        }
-        say(QStringLiteral("The GPU at %1 can't encode H.265 or H.264 (VA-API).").arg(gpu));
-    }
-    if (codecs.isEmpty())
-        return 1;
+    const QStringList codecs = encoders.first().codecs;
 
     HostServer::Options options;
     bool portOk = false;
@@ -185,12 +173,7 @@ int runHost(const QStringList &arguments) {
         return displays;
     };
     hooks.codecs = codecs;
-    for (const QString &codec : codecs) {
-        const QSize limit =
-            VideoEncoder::hardwareLimit(renderNode, codec == QLatin1String("H265") ? VideoCodec::H265 : VideoCodec::H264);
-        if (!limit.isEmpty())
-            hooks.limits.insert(codec, limit);
-    }
+    hooks.limits = encoders.first().limits;
     if (makesScreens) {
         hooks.makeScreen = [&desktop, &screens](const ScreenSpec &spec, HostServer::Hooks::ScreenMade done) {
             screens.create(spec, [&desktop, spec, done](const QString &output, const QString &error) {
@@ -209,8 +192,8 @@ int runHost(const QStringList &arguments) {
         };
         hooks.removeScreen = [&screens](const QString &display) { screens.remove(display); };
     }
-    hooks.source = [renderNode](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
-        return std::make_unique<ScreenSource>(request, renderNode);
+    hooks.source = [encoders](const StreamRequest &request) -> std::unique_ptr<VideoSource> {
+        return std::make_unique<ScreenProcess>(request, encoders);
     };
     hooks.input = [&desktop](const QString &display) { return desktop.createInput(display); };
     // Its own connection to Hyprland, so its questions never wait behind a
@@ -260,11 +243,11 @@ int runHost(const QStringList &arguments) {
     QStringList shown;
     for (const DisplayInfo &display : desktop.displays())
         shown.append(QStringLiteral("%1 %2×%3").arg(display.id).arg(display.pixelWidth).arg(display.pixelHeight));
-    say(QStringLiteral("Sharing %1%2 on port %3 as %4, in %5 from %6.")
+    say(QStringLiteral("Sharing %1%2 on port %3 as %4, in %5 encoded on %6.")
             .arg(shown.isEmpty() ? QStringLiteral("no screen yet") : shown.join(QStringLiteral(", ")))
             .arg(makesScreens ? QStringLiteral(" and screens made for each viewer") : QString())
             .arg(server->port())
-            .arg(server->name(), codecs.join(QStringLiteral(" and ")), renderNode));
+            .arg(server->name(), codecs.join(QStringLiteral(" and ")), encoders.first().describe()));
     QString noKeyboard;
     if (!KernelKeyboard::available(&noKeyboard))
         say(QStringLiteral("Viewers' keys go to the desktop past any key remapper here (%1).").arg(noKeyboard));

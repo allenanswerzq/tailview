@@ -13,5 +13,11 @@ QString desktop();
 // Every GPU's render node, the desktop's first: it shares pictures with the
 // desktop as they are, where another GPU's may have to be copied.
 QStringList all();
+// The same, those on a card of their own before the ones built into a
+// processor: a card has work to spare where a processor's GPU, which draws the
+// desktop too, soon hasn't.
+QStringList cardsFirst();
+// What the GPU at this render node calls itself, where there are several.
+QString name(const QString &node);
 
 } // namespace gpus

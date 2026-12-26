@@ -1,0 +1,51 @@
+#version 450
+
+// Turns the screen, in RGB, into NV12 at the size to send: BT.709 in the
+// range video uses, one brightness for each pixel and one color for every
+// four. Each run makes one color and the four pixels it belongs to.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D screen;
+layout(binding = 1, r8) uniform writeonly image2D brightness;
+layout(binding = 2, rg8) uniform writeonly image2D color;
+
+layout(push_constant) uniform Sizes {
+    ivec2 pixels;  // of the picture to send
+    ivec2 looks;   // how many to take of the screen for each, across and down
+    int flip;
+};
+
+// The screen where one sent pixel, centered here, lies: all of it, so a
+// picture made smaller keeps its thin lines.
+vec3 at(vec2 center) {
+    vec3 sum = vec3(0);
+    for (int y = 0; y < looks.y; ++y) {
+        for (int x = 0; x < looks.x; ++x) {
+            vec2 place = (center + (vec2(x, y) + 0.5) / vec2(looks) - 0.5) / vec2(pixels);
+            if (flip != 0)
+                place.y = 1.0 - place.y;
+            sum += textureLod(screen, place, 0.0).rgb;
+        }
+    }
+    return sum / float(looks.x * looks.y);
+}
+
+const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(block * 2, pixels)))
+        return;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 pixel = block * 2 + ivec2(i & 1, i >> 1);
+        float y = dot(at(vec2(pixel) + 0.5), weights);
+        imageStore(brightness, pixel, vec4((16.0 + 219.0 * y) / 255.0));
+    }
+    // Video puts the color on the left two of the four pixels, halfway down.
+    vec2 corner = vec2(block * 2);
+    vec3 rgb = (at(corner + vec2(0.0, 1.0)) + at(corner + vec2(1.0, 1.0))) / 2.0;
+    float y = dot(rgb, weights);
+    vec2 difference = vec2(rgb.b - y, rgb.r - y) / (2.0 * (1.0 - weights.br));
+    imageStore(color, block, vec4((128.0 + 224.0 * difference) / 255.0, 0.0, 0.0));
+}

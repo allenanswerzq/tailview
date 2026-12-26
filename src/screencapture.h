@@ -8,11 +8,14 @@
 
 #include <memory>
 
+#include "encodinggpu.h"
 #include "hostparts.h"
 
 class ScreenSource : public VideoSource {
 public:
-    ScreenSource(const StreamRequest &request, const QString &renderNode);
+    // It encodes on the first of these GPUs that will at the time: a card's
+    // memory may be full of something else.
+    ScreenSource(const StreamRequest &request, const QList<EncodingGpu> &gpus);
     ~ScreenSource() override;
 
     bool start(Sink sink, QString *error) override;
