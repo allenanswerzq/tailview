@@ -1,8 +1,9 @@
 #pragma once
 
-// Where the desktop has its pointer, for a host to tell its viewers when the
-// desktop itself moved it: a shortcut that gives another window the keys
-// takes the pointer along. Hyprland says no word of it, so this asks: after
+// Where the desktop has its pointer, and which screen has the keys, for a host
+// to tell its viewers when the desktop itself moved them: a shortcut that
+// gives another window the keys takes the pointer along. Hyprland says no word
+// of the pointer, so this asks: after
 // the keys go to another window or the screens change, and after a viewer's
 // key, once what it set off is done.
 
@@ -29,8 +30,9 @@ public:
     void lookAgain(int ms);
 
 signals:
-    // The pointer, and each screen's place, on the desktop's layout.
-    void seen(const QPointF &pointer, const QHash<QString, QRectF> &screens);
+    // The pointer, and each screen's place, on the desktop's layout, and the
+    // screen whose window has the keys. One that mirrors another has no place.
+    void seen(const QPointF &pointer, const QHash<QString, QRectF> &screens, const QString &focused);
 
 private:
     void eventsArrived();

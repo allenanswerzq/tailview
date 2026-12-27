@@ -54,7 +54,8 @@ public:
     // what this computer's monitors mirror, is known only once that is done.
     void create(const ScreenSpec &spec, Made done);
     void resize(const QString &output, const ScreenSpec &spec, std::function<void(const QString &error)> done);
-    void remove(const QString &output);
+    // then runs once it has gone.
+    void remove(const QString &output, std::function<void()> then = {});
     // done runs once every screen is gone, those going already too, and
     // Hyprland has done all that goes with them.
     void removeAll(std::function<void()> done = {});

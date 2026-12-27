@@ -48,6 +48,7 @@
 #include "rtcsession.h"
 #include "rtp.h"
 #include "screenspec.h"
+#include "shortcuts.h"
 #include "scrcpy.h"
 #include "transportfeedback.h"
 #include "videodecoder.h"
@@ -532,7 +533,11 @@ HostServer::Hooks screenHooks(const std::shared_ptr<Received> &received, const s
         screens->resized << spec;
         QTimer::singleShot(0, [done] { done({}); });
     };
-    hooks.removeScreen = [screens](const QString &display) { screens->removed << display; };
+    hooks.removeScreen = [screens](const QString &display, std::function<void()> done) {
+        screens->removed << display;
+        if (done)
+            QTimer::singleShot(0, done);
+    };
     return hooks;
 }
 
@@ -1139,9 +1144,12 @@ private slots:
         QPointF pointer;
         QHash<QString, QRectF> screens;
         int looks = 0;
-        connect(&watch, &PointerWatch::seen, this, [&](const QPointF &at, const QHash<QString, QRectF> &all) {
+        QString focused;
+        connect(&watch, &PointerWatch::seen, this,
+                [&](const QPointF &at, const QHash<QString, QRectF> &all, const QString &keys) {
             pointer = at;
             screens = all;
+            focused = keys;
             ++looks;
         });
         watch.start();
@@ -1155,6 +1163,7 @@ private slots:
         QCOMPARE(pointer, QPointF(1700, 40));
         QCOMPARE(screens.value("eDP-1"), QRectF(0, 0, 1600, 1000));
         QCOMPARE(screens.value("TAILVIEW-1"), QRectF(1600, 0, 1280, 800));
+        QCOMPARE(focused, QString("eDP-1"));
         fake.tell("windowtitle>>2");
         QTest::qWait(100);
         QCOMPARE(looks, 1);
@@ -1330,8 +1339,27 @@ private slots:
             QCOMPARE(watch.status(3000), Status::Stalled);
             said.resizing = 0;
             said.locked = 0;
+            said.keys = 0;
+            // Not for a moment without the keys, as when they are on their way.
+            watch.beat(said, 2500, 0);
+            QCOMPARE(watch.status(2600), Status::Fine);
             watch.beat(said, 3000, 0);
+            QCOMPARE(watch.status(3100), Status::KeysElsewhere);
+            // Nor for a window no one types in, or did just now.
+            watch.setTyping(false);
             QCOMPARE(watch.status(3100), Status::Fine);
+            watch.beat(said, 3500, 0);
+            watch.beat(said, 4000, 0);
+            QCOMPARE(watch.status(4100), Status::Fine);
+            watch.setTyping(true);
+            QCOMPARE(watch.status(4100), Status::Fine);
+            watch.beat(said, 4500, 0);
+            QCOMPARE(watch.status(4600), Status::Fine);
+            watch.beat(said, 5000, 0);
+            QCOMPARE(watch.status(5100), Status::KeysElsewhere);
+            said.keys = 1;
+            watch.beat(said, 5500, 0);
+            QCOMPARE(watch.status(5600), Status::Fine);
         }
         {
             // The host sends ten pictures a beat, and none show.
@@ -1394,6 +1422,7 @@ private slots:
         QCOMPARE(read->locked, 1);
         QCOMPARE(read->screenOn, 0);
         QCOMPARE(read->resizing, -1);
+        QCOMPARE(read->keys, -1);
         QVERIFY(!LinkWatch::readBeat(QJsonObject{{"type", "beat"}}));
         QVERIFY(!LinkWatch::readBeat(QJsonObject{{"type", "pong"}, {"every", 500}}));
     }
@@ -1778,6 +1807,161 @@ private slots:
         connection.stop();
         QTRY_COMPARE(server.sessionCount(), 0);
         QVERIFY(received->releases >= 1);
+    }
+
+    void theKeysStayWithTheScreenThatStays() {
+        // Two windows of one computer, each with a screen of its own there.
+        auto received = std::make_shared<Received>();
+        auto screens = std::make_shared<MadeScreens>();
+        HostServer::Hooks hooks = screenHooks(received, screens);
+        hooks.makeScreen = [screens](const ScreenSpec &spec, HostServer::Hooks::ScreenMade done) {
+            screens->made << spec;
+            const QString name = "TAILVIEW-" + QString::number(screens->made.size());
+            QTimer::singleShot(0, [done, name] { done(name, {}); });
+        };
+        std::function<void()> gone;
+        hooks.removeScreen = [&, screens](const QString &display, std::function<void()> done) {
+            screens->removed << display;
+            gone = done;
+        };
+        QStringList focused;
+        hooks.focusDisplay = [&](const QString &display, std::function<void()> done) {
+            focused << display;
+            done();
+        };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoders[3];
+        std::vector<std::unique_ptr<Connection>> viewers;
+        QSignalSpy sessions(&server, &HostServer::sessionsChanged);
+        for (VideoDecoder &decoder : decoders) {
+            viewers.push_back(std::make_unique<Connection>(&network, &decoder));
+            Connection::Options options;
+            options.screen = {QSize(640, 480), 1, 60};
+            viewers.back()->start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+            QTRY_COMPARE_WITH_TIMEOUT(viewers.back()->state(), Connection::State::Streaming, 15000);
+        }
+        const QHash<QString, QRectF> places{{"DP-1", QRectF(0, 0, 640, 480)},
+                                            {"TAILVIEW-1", QRectF(640, 0, 640, 480)},
+                                            {"TAILVIEW-2", QRectF(1280, 0, 640, 480)},
+                                            {"TAILVIEW-3", QRectF(1920, 0, 640, 480)}};
+        const auto keysOn = [&](const char *display) { server.pointerSeen({10, 10}, places, display); };
+
+        // The second has the keys as the first one's screen goes, and the
+        // desktop puts its monitor in use for it.
+        keysOn("TAILVIEW-2");
+        viewers[0]->stop();
+        QTRY_COMPARE(screens->removed, QStringList{"TAILVIEW-1"});
+        keysOn("DP-1");
+        QVERIFY(focused.isEmpty());
+        gone();
+        QCOMPARE(focused, QStringList{"TAILVIEW-2"});
+        keysOn("TAILVIEW-2");
+
+        // The window of the second closes, and the third gets the keys while
+        // the screen still goes.
+        viewers[1]->stop();
+        QTRY_COMPARE(screens->removed.size(), 2);
+        QTRY_COMPARE(server.sessionCount(), 1);
+        viewers[2]->sendKeysHere();
+        QTRY_COMPARE(focused.size(), 2);
+        keysOn("DP-1");
+        gone();
+        QCOMPARE(focused.mid(1), (QStringList{"TAILVIEW-3", "TAILVIEW-3"}));
+
+        // Whoever sits at the computer uses its monitor: it stays in use.
+        keysOn("DP-1");
+        viewers[2]->stop();
+        QTRY_COMPARE(screens->removed.size(), 3);
+        gone();
+        QCOMPARE(focused.size(), 3);
+    }
+
+    void whatIsTypedGoesToTheScreenItsWindowShows() {
+        // Two windows watch a screen each of the same computer, whose keys
+        // are on one of them.
+        auto received = std::make_shared<Received>();
+        HostServer::Hooks hooks = testHooks(received);
+        QStringList focused;
+        std::function<void()> given;
+        hooks.focusDisplay = [&](const QString &display, std::function<void()> done) {
+            focused << display;
+            given = done;
+        };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoders[2];
+        Connection first(&network, &decoders[0]);
+        Connection second(&network, &decoders[1]);
+        QSignalSpy open(&first, &Connection::cursorEmbeddedChanged);
+        QSignalSpy alsoOpen(&second, &Connection::cursorEmbeddedChanged);
+        Connection::Options options;
+        const QUrl url("http://127.0.0.1:" + QString::number(server.port()));
+        options.display = "TEST-1";
+        first.start(url, options);
+        options.display = "TEST-2";
+        second.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(first.state(), Connection::State::Streaming, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(second.state(), Connection::State::Streaming, 15000);
+        QTRY_VERIFY(open.count() == 1 && alsoOpen.count() == 1);
+        const QHash<QString, QRectF> screens{{"TEST-1", QRectF(0, 0, 320, 240)}, {"TEST-2", QRectF(320, 0, 640, 480)}};
+        const auto keysOn = [&](const char *display) { server.pointerSeen({10, 10}, screens, display); };
+        const auto type = [](Connection &viewer, const char *code) {
+            viewer.sendInput(protocol::key(true, code, 0));
+            viewer.sendInput(protocol::key(false, code, 0));
+        };
+
+        // The first types while the keys are on the other's screen: they go
+        // to its own before its key does.
+        keysOn("TEST-2");
+        type(first, "KeyA");
+        QTRY_COMPARE(focused, QStringList{"TEST-1"});
+        QVERIFY(received->events.isEmpty());
+        keysOn("TEST-1");
+        given();
+        QTRY_COMPARE(received->events.size(), 2);
+        // Its next keys go straight on, and so do they after a shortcut that
+        // took the keys to the other screen, of which it hears.
+        type(first, "KeyB");
+        QTRY_COMPARE(received->events.size(), 4);
+        keysOn("TEST-2");
+        type(first, "KeyC");
+        QTRY_COMPARE(received->events.size(), 6);
+        QCOMPARE(focused.size(), 1);
+        QTRY_COMPARE(first.link(), LinkWatch::Status::KeysElsewhere);
+        QCOMPARE(second.link(), LinkWatch::Status::Fine);
+        // Its window gets the keys on its own desktop again: so does its screen.
+        first.sendKeysHere();
+        QTRY_COMPARE(focused, (QStringList{"TEST-1", "TEST-1"}));
+        keysOn("TEST-1");
+        given();
+        QTRY_COMPARE(first.link(), LinkWatch::Status::Fine);
+
+        // The pointer of the second went to its screen, and the keys along.
+        second.sendInput(protocol::pointerMove(0.5, 0.5, 0, 1));
+        QTRY_COMPARE(received->events.size(), 7);
+        keysOn("TEST-2");
+        type(second, "KeyD");
+        QTRY_COMPARE(received->events.size(), 9);
+        QCOMPARE(focused.size(), 2);
+        // Now the first types, and the desktop never says it is done.
+        type(first, "KeyE");
+        QTRY_COMPARE(focused.size(), 3);
+        QCOMPARE(received->events.size(), 9);
+        QTRY_COMPARE(received->events.size(), 11);
+        QCOMPARE(received->events[9].code, QByteArray("KeyE"));
+
+        // A screen that mirrors another has nowhere to put them.
+        server.pointerSeen({10, 10}, {{"TEST-1", QRectF(0, 0, 320, 240)}}, "TEST-1");
+        type(second, "KeyF");
+        QTRY_COMPARE(received->events.size(), 13);
+        QCOMPARE(focused.size(), 3);
+        QTRY_COMPARE(second.link(), LinkWatch::Status::Fine);
+        first.stop();
+        second.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
     }
 
     void whatTheVideoAsksForReachesTheHost() {
@@ -2404,48 +2588,235 @@ private slots:
         QCOMPARE(screens->removed, QStringList{"TAILVIEW-1"});
     }
 
-    void keysGoToTheHostButTheChordsStay() {
+    void shortcutsAreReadFromTheirFile() {
+        using shortcuts::Action;
+        const auto text = [](const QString &written) {
+            const auto shortcut = shortcuts::read(written);
+            return shortcut ? shortcut->text() : QString("refused");
+        };
+        QCOMPARE(text("caps + ENTER"), QString("Caps+Enter"));
+        QCOMPARE(text("Super+shift+ctrl+f5"), QString("Ctrl+Shift+Super+F5"));
+        QCOMPARE(text("F12"), QString("F12"));
+        QCOMPARE(text("Alt++"), QString("Alt++"));
+        QCOMPARE(text("None"), QString());
+        // What would keep a key for typing, or is no key.
+        for (const char *bad : {"", "Q", "Shift+Q", "Enter", "Caps", "Caps+", "Caps+Ctrl", "Hyper+Q", "Caps+Quux", "Caps+Q,Q"})
+            QCOMPARE(text(bad), QString("refused"));
+
+        const auto texts = [](const shortcuts::Shortcuts &all) {
+            return QStringList{all[Action::ShortcutsHere].text(), all[Action::FullScreen].text(),
+                               all[Action::Disconnect].text(), all[Action::Numbers].text()};
+        };
+        const QStringList standard{"Caps+Enter", "Caps+F", "Caps+Q", "Caps+S"};
+        QTemporaryDir dir;
+        const QString file = dir.filePath("shortcuts.conf");
+        QCOMPARE(texts(shortcuts::load(file)), standard);
+        // Lines that can't be used leave what they'd change as it is.
+        QVERIFY(write(file, "disconnect=Q\nnumbers=\nquit=Caps+W\n"));
+        QCOMPARE(texts(shortcuts::load(file)), standard);
+        // A key taken from another shortcut is the one's that asked for it.
+        QVERIFY(write(file, "# Mine\ndisconnect = Ctrl+Alt+Q\nnumbers=Caps+Enter\nfull-screen=none\n"));
+        QCOMPARE(texts(shortcuts::load(file)), (QStringList{"", "", "Ctrl+Alt+Q", "Caps+Enter"}));
+        QVERIFY(shortcuts::useCaps(shortcuts::load(file)));
+    }
+
+    void aSessionTakesTheShortcutsAsTheyAreSetNow() {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("hosts.conf"), {});
         RemoteInput input;
+        input.setTarget(&backend);
+        QSignalSpy changed(&input, &RemoteInput::shortcutsChanged);
+        QCOMPARE(input.shortcutTexts().value("disconnect").toString(), QString("Caps+Q"));
+        QVERIFY(write(dir.filePath("shortcuts.conf"), "disconnect=Ctrl+Alt+Q\n"));
+        input.setActive(true);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(input.shortcutTexts().value("disconnect").toString(), QString("Ctrl+Alt+Q"));
+        QCOMPARE(input.shortcutTexts().value("numbers").toString(), QString("Caps+S"));
+    }
+
+    void keysGoToTheHostButTheShortcutsStay() {
+        RemoteInput input;
+        input.setSize({400, 100});
         QList<QByteArray> sent;
         connect(&input, &RemoteInput::sent, this, [&](const QByteArray &message, bool) { sent << message; });
         QSignalSpy disconnects(&input, &RemoteInput::disconnectRequested);
+        QSignalSpy screens(&input, &RemoteInput::fullScreenRequested);
+        QSignalSpy numbers(&input, &RemoteInput::statsRequested);
+        quint64 now = 1000;
+        const auto key = [&](QEvent::Type type, int qtKey, quint32 evdev, Qt::KeyboardModifiers modifiers = {}) {
+            QKeyEvent event(type, qtKey, modifiers, evdev + 8, 0, 0);
+            event.setTimestamp(now);
+            QCoreApplication::sendEvent(&input, &event);
+        };
+        const auto press = [&](int qtKey, quint32 evdev, Qt::KeyboardModifiers modifiers = {}) {
+            key(QEvent::KeyPress, qtKey, evdev, modifiers);
+        };
+        const auto release = [&](int qtKey, quint32 evdev, Qt::KeyboardModifiers modifiers = {}) {
+            key(QEvent::KeyRelease, qtKey, evdev, modifiers);
+        };
+        const auto down = [&](const char *code, uint8_t modifiers = 0) { return protocol::key(true, code, modifiers, false, uint32_t(now)); };
+        const auto up = [&](const char *code, uint8_t modifiers = 0) { return protocol::key(false, code, modifiers, false, uint32_t(now)); };
+        // Where Caps Lock does nothing on this desktop, it has no name.
+        const int caps = Qt::Key_unknown;
+
+        press(Qt::Key_A, 30);
+        QVERIFY(sent.isEmpty());
+        input.setActive(true);
+        press(Qt::Key_A, 30);
+        release(Qt::Key_A, 30);
+        QCOMPARE(sent, (QList<QByteArray>{down("KeyA"), up("KeyA")}));
+        sent.clear();
+
+        // Each shortcut works here, and the host hears nothing of it.
+        press(caps, 58);
+        press(Qt::Key_F, 33);
+        release(Qt::Key_F, 33);
+        press(Qt::Key_S, 31);
+        release(Qt::Key_S, 31);
+        QCOMPARE(screens.count(), 1);
+        QCOMPARE(numbers.count(), 1);
+        press(Qt::Key_Return, 28);
+        QVERIFY(!input.capturing());
+        release(Qt::Key_Return, 28);
+        press(Qt::Key_Enter, 96, Qt::KeypadModifier);
+        QVERIFY(input.capturing());
+        release(Qt::Key_Enter, 96, Qt::KeypadModifier);
+        release(caps, 58);
+        QVERIFY(sent.isEmpty());
+        // Let go of in the other order as well.
+        press(caps, 58);
+        press(Qt::Key_F, 33);
+        release(caps, 58);
+        release(Qt::Key_F, 33);
+        QCOMPARE(screens.count(), 2);
+        QVERIFY(sent.isEmpty());
+        // The keys alone, or with another modifier, are the host's.
+        press(Qt::Key_F, 33);
+        release(Qt::Key_F, 33);
+        QCOMPARE(sent, (QList<QByteArray>{down("KeyF"), up("KeyF")}));
+        press(Qt::Key_Control, 29);
+        press(caps, 58);
+        sent.clear();
+        press(Qt::Key_F, 33, Qt::ControlModifier);
+        QCOMPARE(sent, (QList<QByteArray>{down("CapsLock", protocol::Control), down("KeyF", protocol::Control)}));
+        release(Qt::Key_F, 33, Qt::ControlModifier);
+        release(caps, 58);
+        release(Qt::Key_Control, 29, Qt::ControlModifier);
+        QCOMPARE(screens.count(), 2);
+        sent.clear();
+
+        // A tap of Caps Lock is the host's, as it lets go; so is Caps Lock with
+        // a key that is no shortcut, a click or a scroll.
+        press(caps, 58);
+        QVERIFY(sent.isEmpty());
+        now += 120;
+        release(caps, 58);
+        QCOMPARE(sent, (QList<QByteArray>{down("CapsLock"), up("CapsLock")}));
+        sent.clear();
+        press(caps, 58);
+        now += 500;
+        press(Qt::Key_H, 35);
+        release(Qt::Key_H, 35);
+        press(Qt::Key_J, 36);
+        release(caps, 58);
+        release(Qt::Key_J, 36);
+        QCOMPARE(sent, (QList<QByteArray>{down("CapsLock"), down("KeyH"), up("KeyH"), down("KeyJ"), up("CapsLock"), up("KeyJ")}));
+        sent.clear();
+        press(caps, 58);
+        QMouseEvent click(QEvent::MouseButtonPress, QPointF(100, 50), QPointF(100, 50), Qt::LeftButton, Qt::LeftButton, {});
+        click.setTimestamp(now);
+        QCoreApplication::sendEvent(&input, &click);
+        QCOMPARE(sent.first(), down("CapsLock"));
+        QCOMPARE(sent.size(), 3);
+        // The host lets go of all of it when a shortcut comes after all.
+        press(Qt::Key_S, 31);
+        QCOMPARE(numbers.count(), 2);
+        QCOMPARE(sent.size(), 5);
+        QCOMPARE(sent.last(), protocol::key(false, "CapsLock", 0));
+        release(Qt::Key_S, 31);
+        release(caps, 58);
+        QCOMPARE(sent.size(), 5);
+        sent.clear();
+        // Held for a shortcut that never came, Caps Lock was no tap.
+        press(caps, 58);
+        now += 800;
+        release(caps, 58);
+        QVERIFY(sent.isEmpty());
+        // After a shortcut it goes on with a key for the host.
+        press(caps, 58);
+        press(Qt::Key_S, 31);
+        release(Qt::Key_S, 31);
+        press(Qt::Key_H, 35);
+        QCOMPARE(sent, (QList<QByteArray>{down("CapsLock"), down("KeyH")}));
+        release(Qt::Key_H, 35);
+        release(caps, 58);
+        sent.clear();
+
+        // While the host doesn't answer they work, and a tap is left out.
+        QSignalSpy dropped(&input, &RemoteInput::droppedWhileStalled);
+        input.setStalled(true);
+        press(caps, 58);
+        press(Qt::Key_H, 35);
+        release(Qt::Key_H, 35);
+        press(Qt::Key_S, 31);
+        release(Qt::Key_S, 31);
+        release(caps, 58);
+        press(caps, 58);
+        release(caps, 58);
+        QCOMPARE(numbers.count(), 4);
+        QVERIFY(sent.isEmpty());
+        input.setStalled(false);
+        QCOMPARE(dropped.value(0).value(0).toInt(), 2);
+
+        // On a layout without Latin letters, the key where Q is on most.
+        sent.clear();
+        press(caps, 58);
+        press(Qt::Key(0x0439), 16);
+        QCOMPARE(disconnects.count(), 1);
+        QVERIFY(sent.isEmpty());
+    }
+
+    void shortcutsWithoutCapsLockLeaveItToTheHost() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("shortcuts.conf"),
+                      "shortcuts-here=Ctrl+Alt+Z\nfull-screen=F11\ndisconnect=Ctrl+Alt+Q\nnumbers=none\n"));
+        Backend backend(dir.filePath("hosts.conf"), {});
+        RemoteInput input;
+        input.setTarget(&backend);
+        QList<QByteArray> sent;
+        connect(&input, &RemoteInput::sent, this, [&](const QByteArray &message, bool) { sent << message; });
+        QSignalSpy disconnects(&input, &RemoteInput::disconnectRequested);
+        QSignalSpy screens(&input, &RemoteInput::fullScreenRequested);
         const auto key = [&](QEvent::Type type, int qtKey, quint32 evdev, Qt::KeyboardModifiers modifiers = {}) {
             QKeyEvent event(type, qtKey, modifiers, evdev + 8, 0, 0);
             QCoreApplication::sendEvent(&input, &event);
         };
-
-        key(QEvent::KeyPress, Qt::Key_A, 30);
-        QVERIFY(sent.isEmpty());
         input.setActive(true);
-        key(QEvent::KeyPress, Qt::Key_A, 30);
-        key(QEvent::KeyRelease, Qt::Key_A, 30);
-        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyA", 0), protocol::key(false, "KeyA", 0)}));
+        key(QEvent::KeyPress, Qt::Key_CapsLock, 58);
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "CapsLock", 0)}));
+        key(QEvent::KeyRelease, Qt::Key_CapsLock, 58);
+        QCOMPARE(sent.size(), 2);
+        key(QEvent::KeyPress, Qt::Key_F11, 87);
+        key(QEvent::KeyRelease, Qt::Key_F11, 87);
+        QCOMPARE(screens.count(), 1);
+        QCOMPARE(sent.size(), 2);
 
-        sent.clear();
-        const Qt::KeyboardModifiers chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
+        const Qt::KeyboardModifiers both = Qt::ControlModifier | Qt::AltModifier;
         key(QEvent::KeyPress, Qt::Key_Control, 29);
         key(QEvent::KeyPress, Qt::Key_Alt, 56, Qt::ControlModifier);
-        key(QEvent::KeyPress, Qt::Key_Shift, 42, Qt::ControlModifier | Qt::AltModifier);
-        QCOMPARE(sent.size(), 3);
-        QCOMPARE(sent[2], protocol::key(true, "ShiftLeft", protocol::Shift | protocol::Control | protocol::Alt));
+        QCOMPARE(sent.size(), 4);
+        QCOMPARE(sent[3], protocol::key(true, "AltLeft", protocol::Control | protocol::Alt));
         sent.clear();
-        key(QEvent::KeyPress, Qt::Key_Q, 16, chord);
+        key(QEvent::KeyPress, Qt::Key_Q, 16, both);
         QCOMPARE(disconnects.count(), 1);
-        // The host sees the three let go of, and never sees Q.
-        QCOMPARE(sent.size(), 3);
+        // The host sees the two let go of, and never sees Q.
+        QCOMPARE(sent.size(), 2);
         for (const QByteArray &message : std::as_const(sent))
             QCOMPARE(message[0], char(0x06));
         sent.clear();
-        key(QEvent::KeyRelease, Qt::Key_Q, 16, chord);
-        key(QEvent::KeyRelease, Qt::Key_Shift, 42, chord);
+        key(QEvent::KeyRelease, Qt::Key_Q, 16, both);
+        key(QEvent::KeyRelease, Qt::Key_Alt, 56, both);
         QVERIFY(sent.isEmpty());
-
-        // Z hands the desktop its shortcuts back, and takes them again.
-        QVERIFY(input.capturing());
-        key(QEvent::KeyPress, Qt::Key_Z, 44, chord);
-        QVERIFY(!input.capturing());
-        key(QEvent::KeyPress, Qt::Key_Z, 44, chord);
-        QVERIFY(input.capturing());
     }
 
     void keysLetGoOfWhileTheWindowLostTheKeysAreLetGoOfOnTheHost() {
@@ -2469,20 +2840,30 @@ private slots:
         input.keyboardLeft();
         QCOMPARE(sent, (QList<QByteArray>{protocol::key(false, "ShiftLeft", 0)}));
 
-        // A chord's key let go of elsewhere doesn't swallow its next release
-        // here, which would leave it held on the host.
-        const Qt::KeyboardModifiers chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
-        key(QEvent::KeyPress, Qt::Key_Control, 29);
-        key(QEvent::KeyPress, Qt::Key_Alt, 56, Qt::ControlModifier);
-        key(QEvent::KeyPress, Qt::Key_Shift, 42, Qt::ControlModifier | Qt::AltModifier);
-        key(QEvent::KeyPress, Qt::Key_Z, 44, chord);
-        QVERIFY(!input.capturing());
+        // A shortcut's key let go of elsewhere doesn't swallow its next release
+        // here, which would leave it held on the host, and Caps Lock let go of
+        // elsewhere isn't held here any more.
+        key(QEvent::KeyPress, Qt::Key_unknown, 58);
+        key(QEvent::KeyPress, Qt::Key_S, 31);
         input.keyboardLeft();
         input.keyboardEntered({});
         sent.clear();
-        key(QEvent::KeyPress, Qt::Key_Z, 44);
-        key(QEvent::KeyRelease, Qt::Key_Z, 44);
-        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyZ", 0), protocol::key(false, "KeyZ", 0)}));
+        key(QEvent::KeyPress, Qt::Key_S, 31);
+        key(QEvent::KeyRelease, Qt::Key_S, 31);
+        QCOMPARE(sent, (QList<QByteArray>{protocol::key(true, "KeyS", 0), protocol::key(false, "KeyS", 0)}));
+
+        // Held as the window gets the keys, it starts a shortcut but is no tap.
+        sent.clear();
+        input.keyboardLeft();
+        input.keyboardEntered({58});
+        key(QEvent::KeyPress, Qt::Key_Return, 28);
+        QVERIFY(!input.capturing());
+        key(QEvent::KeyRelease, Qt::Key_Return, 28);
+        key(QEvent::KeyRelease, Qt::Key_unknown, 58);
+        input.keyboardLeft();
+        input.keyboardEntered({58});
+        key(QEvent::KeyRelease, Qt::Key_unknown, 58);
+        QVERIFY(sent.isEmpty());
     }
 
     void inputMadeWhileTheHostIsQuietIsLeftOut() {

@@ -456,6 +456,18 @@ void Backend::showOn(RemotePicture *screen) {
             [this](const QString &where) { m_connection->say(QStringLiteral("The pictures are drawn from %1").arg(where)); });
 }
 
+QString Backend::shortcutsFile() const {
+    return QFileInfo(m_settingsFile).dir().filePath(QStringLiteral("shortcuts.conf"));
+}
+
+void Backend::setTyping(bool typing) {
+    m_connection->setTyping(typing);
+}
+
+void Backend::sendKeysHere() {
+    m_connection->sendKeysHere();
+}
+
 bool Backend::sendInput(const QByteArray &message) {
     return m_connection->sendInput(message);
 }

@@ -200,6 +200,12 @@ void Session::askForKeyframe(const QString &why) {
     requestKeyframe();
 }
 
+void Session::setTyping(bool typing) {
+    m_watch.setTyping(typing);
+    if (m_link == LinkWatch::Status::KeysElsewhere)
+        watchLink();
+}
+
 void Session::watchLink() {
     if (!live() || m_state != State::Streaming)
         return;

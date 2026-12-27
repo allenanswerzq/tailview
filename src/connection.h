@@ -26,6 +26,7 @@ public:
     QString tag() const override;
 
     bool sendInput(const QByteArray &message) override;
+    void sendKeysHere() override;
     bool sendHover(const QByteArray &message) override;
 
 protected:

@@ -19,9 +19,9 @@ receive. Then it mixes these things in random order until the time runs out:
   Alt, and smooth and notched scrolling
 - moving the focus to another local window and back, sometimes while a key or
   modifier is still held
-- Tailview's own Ctrl+Alt+Shift chords: S for the numbers, Z for shortcuts, F
-  for fullscreen, which resizes the host's screen, and Q to disconnect, after
-  which the harness reconnects
+- Tailview's own chords with Caps Lock: S for the numbers, Return for
+  shortcuts, F for fullscreen, which resizes the host's screen, and Q to
+  disconnect, after which the harness reconnects
 
 Every 15 seconds it stops and checks six things:
 

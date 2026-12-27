@@ -73,6 +73,11 @@ QByteArray Hyprland::lua(const QString &text) {
     return quoted + '"';
 }
 
+QByteArray Hyprland::focusMonitor(bool lua, const QString &monitor) {
+    return lua ? "eval hl.dispatch(hl.dsp.focus({ monitor = " + Hyprland::lua(monitor) + " }))"
+               : "dispatch focusmonitor " + monitor.toUtf8();
+}
+
 bool Hyprland::isAvailable() const {
     return !m_folder.isEmpty() && QFileInfo::exists(m_folder + "/.socket.sock");
 }

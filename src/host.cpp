@@ -179,7 +179,9 @@ int runHost(const QStringList &arguments) {
                 whenShown(desktop, display, spec.pixels, done);
             });
         };
-        hooks.removeScreen = [&screens](const QString &display) { screens.remove(display); };
+        hooks.removeScreen = [&screens](const QString &display, std::function<void()> done) {
+            screens.remove(display, std::move(done));
+        };
     }
     // The first encodes; the others stand by, for when it won't.
     auto encoders = std::make_shared<QList<EncodingGpu>>();
@@ -193,6 +195,12 @@ int runHost(const QStringList &arguments) {
     DesktopWatch desktopWatch(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
     desktopWatch.start();
     hooks.desktopState = [&desktopWatch](const QString &display) { return desktopWatch.state(display); };
+    if (watchedHyprland.isAvailable()) {
+        hooks.focusDisplay = [&watchedHyprland, &screens](const QString &display, std::function<void()> done) {
+            watchedHyprland.request(Hyprland::focusMonitor(screens.takesLua(), display),
+                                    [done](bool, const QByteArray &) { done(); });
+        };
+    }
 
     // Made after the desktop and the screens, so every session's keyboard
     // goes first, and the screens are taken away once no one watches them.
@@ -205,8 +213,9 @@ int runHost(const QStringList &arguments) {
     PointerWatch pointerWatch(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
     QObject::connect(server.get(), &HostServer::keyPressed, &pointerWatch, &PointerWatch::keyPressed);
     QObject::connect(&pointerWatch, &PointerWatch::seen, server.get(),
-                     [&server, &pointerWatch](const QPointF &pointer, const QHash<QString, QRectF> &screens) {
-                         if (!server->pointerSeen(pointer, screens))
+                     [&server, &pointerWatch](const QPointF &pointer, const QHash<QString, QRectF> &screens,
+                                              const QString &focused) {
+                         if (!server->pointerSeen(pointer, screens, focused))
                              pointerWatch.lookAgain(kPointerAgainMs);
                      });
     pointerWatch.start();

@@ -69,6 +69,11 @@ public:
     virtual bool sendHover(const QByteArray &message) = 0;
     // The viewer's window changed: the screen made for it follows.
     void fitScreen(const ScreenSpec &screen);
+    // The viewer's window has its desktop's keys: what is typed now is for the
+    // screen it shows, whichever screen there had the keys before.
+    virtual void sendKeysHere() {}
+    // Whether the viewer's window is the active one, as LinkWatch::setTyping says.
+    void setTyping(bool typing);
 
 signals:
     void stateChanged();

@@ -115,11 +115,6 @@ QByteArray focusWindow(bool lua, const QString &address) {
                : "dispatch focuswindow " + window.toUtf8();
 }
 
-QByteArray focusMonitor(bool lua, const QString &monitor) {
-    return lua ? "eval hl.dispatch(hl.dsp.focus({ monitor = " + Hyprland::lua(monitor) + " }))"
-               : "dispatch focusmonitor " + monitor.toUtf8();
-}
-
 QByteArray moveCursor(bool lua, QPoint to) {
     const QByteArray x = QByteArray::number(to.x());
     const QByteArray y = QByteArray::number(to.y());
@@ -432,7 +427,7 @@ void VirtualScreens::takeFront(const QString &output, const QList<Front> &fronts
                          return;
                      }
                      // The screen is the one in use now.
-                     m_hyprland->request(focusMonitor(m_lua, output));
+                     m_hyprland->request(Hyprland::focusMonitor(m_lua, output));
                      if (front->window.isEmpty()) {
                          then();
                          return;
@@ -532,15 +527,16 @@ void VirtualScreens::resize(const QString &output, const ScreenSpec &spec, std::
     });
 }
 
-void VirtualScreens::remove(const QString &output) {
+void VirtualScreens::remove(const QString &output, std::function<void()> then) {
     m_screens.removeIf([&](const Screen &screen) { return screen.output == output; });
     ++m_removing;
-    const auto done = [this] {
+    const auto done = [this, then] {
+        finish(then);
         if (--m_removing > 0)
             return;
         const QList<std::function<void()>> waiting = std::exchange(m_whenRemoved, {});
-        for (const auto &then : waiting)
-            then();
+        for (const auto &removed : waiting)
+            removed();
         makeNext();
     };
     if (output != m_mirrored) {

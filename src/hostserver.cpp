@@ -173,11 +173,11 @@ HostServer::~HostServer() {
         const QString screen = session->takeScreen();
         delete session;
         if (!screen.isEmpty())
-            m_hooks.removeScreen(screen);
+            m_hooks.removeScreen(screen, {});
     }
     for (const QString &clientId : m_parked.keys()) {
         if (const QString screen = unpark(clientId); !screen.isEmpty())
-            m_hooks.removeScreen(screen);
+            m_hooks.removeScreen(screen, {});
     }
 }
 
@@ -291,7 +291,7 @@ void HostServer::route(QTcpSocket *socket, const Request &request) {
             if (session->id() == id) {
                 // A goodbye: the screen made for the viewer goes at once.
                 if (const QString screen = session->takeScreen(); !screen.isEmpty())
-                    m_hooks.removeScreen(screen);
+                    removeScreen(screen);
                 session->end(QStringLiteral("The viewer closed it."));
                 return respond(socket, 200, {{"ended", true}});
             }
@@ -299,7 +299,7 @@ void HostServer::route(QTcpSocket *socket, const Request &request) {
         // The viewer's goodbye came after its connection closed.
         for (auto parked = m_parked.cbegin(); parked != m_parked.cend(); ++parked) {
             if (parked->session == id) {
-                m_hooks.removeScreen(unpark(parked.key()));
+                removeScreen(unpark(parked.key()));
                 return respond(socket, 200, {{"ended", true}});
             }
         }
@@ -396,12 +396,12 @@ void HostServer::offer(QTcpSocket *socket, const QByteArray &body) {
         // The viewer gave up on this offer, or made another since.
         if (!guard || self->m_offers.value(clientId) != generation) {
             if (!display.isEmpty())
-                self->m_hooks.removeScreen(display);
+                self->removeScreen(display);
             return;
         }
         if (!error.isEmpty() || display.isEmpty()) {
             if (!display.isEmpty())
-                self->m_hooks.removeScreen(display);
+                self->removeScreen(display);
             return self->respondError(guard, 503, QStringLiteral("Couldn't make a screen: %1").arg(error));
         }
         StreamRequest made = request;
@@ -433,7 +433,7 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
     std::unique_ptr<VideoSource> source = m_hooks.source ? m_hooks.source(request) : nullptr;
     if (!source) {
         if (!screen.isEmpty())
-            m_hooks.removeScreen(screen);
+            removeScreen(screen);
         return respondError(socket, 500, QStringLiteral("Can't capture %1.").arg(request.display));
     }
     std::unique_ptr<InputSink> input = m_hooks.input ? m_hooks.input(request.display) : nullptr;
@@ -454,6 +454,17 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
         removeSession(session);
     });
     connect(session, &HostSession::keyPressed, this, &HostServer::keyPressed);
+    // Its screen may have taken the keys as it was made.
+    m_keysWith = nullptr;
+    connect(session, &HostSession::keysWanted, this, [this, session] { giveKeys(session); });
+    connect(session, &HostSession::inputComes, this, [this, session](bool key) {
+        if (session == m_keysWith)
+            return;
+        if (key)
+            giveKeys(session);
+        else
+            m_keysWith = nullptr;
+    });
     connect(session, &HostSession::screenWanted, this,
             [this, session](const ScreenSpec &wanted) { resizeScreen(session, wanted); });
     emit sessionsChanged(sessionCount());
@@ -500,19 +511,48 @@ void HostServer::resizeScreen(HostSession *session, const ScreenSpec &wanted) {
     });
 }
 
+void HostServer::giveKeys(HostSession *session) {
+    m_keysWith = session;
+    const QString display = session->display();
+    // A screen that mirrors another, or is off, has no window of its own.
+    if (!m_hooks.focusDisplay || m_focused == display || (!m_places.isEmpty() && !m_places.contains(display)))
+        return;
+    if (!m_focused.isEmpty())
+        emit note(QStringLiteral("[%1] The keys go to %2, from %3").arg(session->tag(), display, m_focused));
+    m_typed = session;
+    session->waitForKeys();
+    m_hooks.focusDisplay(display, [guard = QPointer<HostSession>(session)] {
+        if (guard)
+            guard->goOn();
+    });
+}
+
+void HostServer::removeScreen(const QString &screen) {
+    ++m_removing;
+    m_hooks.removeScreen(screen, [guard = QPointer<HostServer>(this)] {
+        if (!guard || --guard->m_removing > 0)
+            return;
+        // Whichever screen the desktop put in use meanwhile, no one meant it.
+        guard->m_keysWith = nullptr;
+        guard->m_focused.clear();
+        if (guard->m_typed)
+            guard->giveKeys(guard->m_typed);
+    });
+}
+
 void HostServer::park(HostSession *session, const QString &screen) {
     const QString clientId = session->clientId();
     if (clientId.isEmpty()) {
-        m_hooks.removeScreen(screen);
+        removeScreen(screen);
         return;
     }
     if (const QString older = unpark(clientId); !older.isEmpty())
-        m_hooks.removeScreen(older);
+        removeScreen(older);
     auto *limit = new QTimer(this);
     limit->setSingleShot(true);
     connect(limit, &QTimer::timeout, this, [this, clientId] {
         if (const QString screen = unpark(clientId); !screen.isEmpty())
-            m_hooks.removeScreen(screen);
+            removeScreen(screen);
     });
     limit->start(HostSession::kDropLimitMs);
     m_parked.insert(clientId, {screen, session->id(), limit});
@@ -547,6 +587,9 @@ void HostServer::respondError(QTcpSocket *socket, int code, const QString &messa
 void HostServer::removeSession(HostSession *session) {
     if (!m_sessions.removeOne(session))
         return;
+    m_keysWith = nullptr;
+    if (m_typed == session)
+        m_typed = nullptr;
     session->disconnect(this);
     session->deleteLater();
     heap::giveBackSoon(this);
@@ -562,9 +605,21 @@ QStringList HostServer::watched() const {
     return displays;
 }
 
-bool HostServer::pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens) {
+bool HostServer::pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens, const QString &focused) {
+    m_places = screens;
+    m_focused = focused;
+    // As a screen goes, the desktop puts others in use, one after the other.
+    if (m_removing == 0 && (!m_typed || m_typed->display() != focused)) {
+        const auto typed = std::find_if(m_sessions.cbegin(), m_sessions.cend(),
+                                        [&](const HostSession *session) { return session->display() == focused; });
+        m_typed = typed == m_sessions.cend() ? nullptr : *typed;
+    }
     bool sure = true;
-    for (HostSession *session : std::as_const(m_sessions))
-        sure = session->pointerSeen(pointer, screens.value(session->display())) && sure;
+    for (HostSession *session : std::as_const(m_sessions)) {
+        const QString display = session->display();
+        session->setKeysHere(focused.isEmpty() || !screens.contains(display) ? std::nullopt
+                                                                             : std::optional(focused == display));
+        sure = session->pointerSeen(pointer, screens.value(display)) && sure;
+    }
     return sure;
 }

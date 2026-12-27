@@ -2,9 +2,12 @@
 
 // The remote screen's input: an item laid over the video that sends what
 // the pointer, the wheel and the keyboard do to the host, in the video's
-// own coordinates, and keeps a few chords for itself, as Moonlight does:
-// Ctrl+Alt+Shift with Q to disconnect, Z to give the desktop its shortcuts
-// back, F for full screen, S for the numbers.
+// own coordinates, and keeps a few shortcuts for itself (shortcuts.h).
+//
+// Most of those are Caps Lock and a key, and Caps Lock may well do something
+// on the host as it goes down or up, so the host hears of it only once it is
+// clear that it isn't for a shortcut here: with the next key that isn't one,
+// a click or a scroll, or as a tap when it is let go of at once.
 
 #include <QByteArray>
 #include <QPointF>
@@ -13,11 +16,13 @@
 #include <QRectF>
 #include <QSet>
 #include <QTimer>
+#include <QVariantMap>
 
 #include <memory>
 #include <optional>
 
 #include "protocol.h"
+#include "shortcuts.h"
 
 class Backend;
 class KeyboardWatch;
@@ -39,6 +44,9 @@ class RemoteInput : public QQuickItem {
     // out, so it doesn't all land at once later, and only what lets go of a
     // key or button the host has down goes.
     Q_PROPERTY(bool stalled READ stalled WRITE setStalled NOTIFY stalledChanged)
+    // What presses each shortcut, as people read it, or empty when none does:
+    // shortcutsHere, fullScreen, disconnect and numbers.
+    Q_PROPERTY(QVariantMap shortcuts READ shortcutTexts NOTIFY shortcutsChanged)
 
 public:
     explicit RemoteInput(QQuickItem *parent = nullptr);
@@ -58,7 +66,10 @@ public:
     void setCursorHidden(bool hidden);
     bool stalled() const { return m_stalled; }
     void setStalled(bool stalled);
+    QVariantMap shortcutTexts() const;
 
+    // Reads the file that sets the shortcuts again, as every session does.
+    Q_INVOKABLE void loadShortcuts();
     // Lets go of every key and button the host thinks is held.
     Q_INVOKABLE void releaseAll();
 
@@ -79,12 +90,13 @@ signals:
     void capturingChanged();
     void cursorChanged();
     void stalledChanged();
+    void shortcutsChanged();
     // The stall is over; this many keys and clicks were left out.
     void droppedWhileStalled(int count);
     void disconnectRequested();
     void fullScreenRequested();
     void statsRequested();
-    // Ctrl+Alt+Shift+Z gave the desktop its shortcuts back, or took them.
+    // The shortcut that gives the desktop its shortcuts back did, or took them.
     void captureToggled();
     // Every message for the host, as it goes; hover moves may be dropped.
     void sent(const QByteArray &message, bool hover);
@@ -109,7 +121,13 @@ private:
     uint8_t modifiers() const;
     void send(const QByteArray &message, bool hover = false);
     void move(const QPointF &local, bool hover, protocol::Time time = {});
-    bool chord(QKeyEvent *event);
+    bool shortcut(const QKeyEvent *event);
+    // Whether Caps Lock is down here, whatever the host heard of it.
+    bool capsDown() const;
+    // The host hears that Caps Lock is down, if it is and it didn't yet.
+    void sendCaps(protocol::Time time);
+    // Caps Lock went up before the host heard that it was down.
+    void letGoOfCaps(const QKeyEvent *event);
     void updateCursor();
     void updateInhibitor();
     void releaseKeys();
@@ -133,8 +151,14 @@ private:
     uint32_t m_sequence = 0;
     QSet<QByteArray> m_heldKeys;
     QSet<int> m_heldButtons;
-    // Chord keys the host never saw go down, so it mustn't see them go up.
+    // Shortcuts' keys the host never saw go down, so it mustn't see them go up.
     QSet<int> m_swallowed;
+    shortcuts::Shortcuts m_shortcuts;
+    // Caps Lock while the host hasn't heard that it is down: it may be the
+    // start of a shortcut, or was in one.
+    enum class Caps { NotHere, Waiting, Used };
+    Caps m_caps = Caps::NotHere;
+    quint64 m_capsSince = 0;
     // A hover move may be lost; the last one goes again on the reliable
     // channel once the pointer rests.
     QTimer m_settle;

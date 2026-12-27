@@ -62,18 +62,31 @@ Add a host the tailnet list doesn't show, such as one on another port, with A: i
 | ? | Show or hide the shortcuts |
 | Q | Quit |
 
-While watching, every key goes to the remote computer except these, pressed with Ctrl+Alt+Shift held:
+While watching, every key goes to the remote computer except these, pressed with Caps Lock held:
 
 | Key | Does |
 | --- | --- |
-| Q | Disconnect |
-| Z | Give the desktop its shortcuts back, or take them again |
-| F | Full screen |
-| S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, how long keys take there and back, decode time, and lost packets |
+| Caps + Return | Give this computer its shortcuts back, or send them again |
+| Caps + F | Full screen |
+| Caps + Q | Disconnect |
+| Caps + S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, how long keys take there and back, decode time, and lost packets |
 
-Super chords, Super+Tab included, reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Only a binding made to ignore that request still acts here. Ctrl+Alt+Shift+Z hands the shortcuts back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming. If a launcher or switcher takes the keys from the window anyway, the keys you were holding are let go of on the remote computer.
+Caps Lock still works on the remote computer, also where a remapper there makes it Escape or a modifier: Tailview sends it along with the first key that isn't one of these, or when you let go of it after a tap. Held on its own and let go of, it does nothing.
 
-A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus.
+`~/.config/tailview/shortcuts.conf` sets other keys, with a line for each one to change. `none` turns one off, and the remote computer gets its keys:
+
+```ini
+shortcuts-here=Ctrl+Alt+Z
+full-screen=Caps+F
+disconnect=Caps+Backspace
+numbers=none
+```
+
+A shortcut is one key with any of Caps, Ctrl, Alt, Shift, and Super before it. The next session goes by what the file says then, and `?` in the list shows what is set. Where nothing remaps Caps Lock on this computer, pressing it for a shortcut also turns capitals on or off here; the ones with Ctrl or Alt don't.
+
+Super chords, Super+Tab included, reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Only a binding made to ignore that request still acts here. Caps + Return hands the shortcuts back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming. If a launcher or switcher takes the keys from the window anyway, the keys you were holding are let go of on the remote computer.
+
+A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus. While this computer has its shortcuts back, the window's title starts with `⌂ `, so the remapper can bring back the ones it makes itself.
 
 ## Watch an Android device
 
@@ -111,6 +124,7 @@ While you watch, the host sends a heartbeat twice a second, saying how many pict
 | The screen on *host* is asleep | The host's screen is off, so it sends no pictures. Moving the pointer wakes a computer's; an Android device's takes a click or a key. A screen that is asleep when you start watching opens without a picture. |
 | The connection to *host* is slow | Keys take well longer there and back than this connection's best, or more packets are lost than it usually loses. |
 | *host* is locked | The host's session is locked. |
+| What you type goes to another screen on *host* | Something on the host gave another of its screens the keys, such as a shortcut there or whoever sits at it. A click in the picture brings them back. |
 
 The host types each key and click as soon as it comes, in order. Keys that the network delivers late and all at once keep the time that was between them, up to 20 ms, so the host's key remapper still tells a sequence of keys from keys pressed together, and a click or move right behind a key waits five milliseconds for the remapper to pass the key on, so it can't act before the key; nothing else waits.
 
@@ -128,6 +142,7 @@ On the host, the screen goes from the compositor to the network without the CPU 
 - Each viewer's copying and encoding runs in a process of its own (`tailview screen`), since a graphics driver keeps the memory it took until its process ends: NVIDIA's keeps over a hundred megabytes. When a driver crashes, the host starts that process again on the next GPU, and the viewer stays connected.
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
 - Keys arrive as physical key codes. The host types them on a kernel keyboard of its own for each viewer, which its key remapper and its layout treat as one more keyboard. Without access to `/dev/uinput`, it types them on a virtual keyboard that carries the desktop's own keymap, so the layout still decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
+- A desktop has one keyboard focus for all its screens. So that each of several windows types on the screen it shows, the host gives that screen the focus when its window gets the keyboard, and before the first key from it after another one typed. When a screen goes, its viewer gone, the desktop puts another in use, and the host gives the focus back to the screen that had it.
 - The host's pointer follows the viewer's only when the viewer's moves. A shortcut that gives another window the keys takes the desktop's pointer along; a viewer that repeated where its own rests would bring it back, and on a desktop where the keys follow the pointer, the keys with it. After a key, and when the focus or the screens change, the host asks Hyprland where its pointer is and tells the viewer if the desktop moved it.
 - Keys, clicks, and the host's heartbeats go on a reliable data channel (SCTP). Its resends wait twice as long each time nothing answers, up to ten seconds by default, which after an outage of a few seconds held the keys back for seconds more while the picture moved again. Both sides cap the wait at a second, so keys flow again within a second of the network coming back. A single lost key is sent again after 50 ms on a quick connection, where the default would hold it for 200.
 

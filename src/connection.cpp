@@ -234,6 +234,11 @@ bool Connection::sendInput(const QByteArray &message) {
     return m_rtc && m_rtc->sendInput(message);
 }
 
+void Connection::sendKeysHere() {
+    if (m_rtc)
+        m_rtc->sendText(QStringLiteral("{\"type\":\"keys\"}"));
+}
+
 bool Connection::sendHover(const QByteArray &message) {
     return m_rtc && m_rtc->sendHover(message);
 }

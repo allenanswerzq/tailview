@@ -40,7 +40,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString cursorName READ cursorName NOTIFY cursorChanged)
     Q_PROPERTY(bool cursorEmbedded READ cursorEmbedded NOTIFY cursorChanged)
     // What's wrong with the link while watching, or empty: stalled, slow,
-    // pictureLost, locked, asleep or resizing.
+    // pictureLost, locked, asleep, resizing or keysElsewhere.
     Q_PROPERTY(QString link READ link NOTIFY linkChanged)
     // How long the host hasn't been heard from, while stalled.
     Q_PROPERTY(int linkSeconds READ linkSeconds NOTIFY linkChanged)
@@ -90,6 +90,13 @@ public:
     // A line for the log, about the window.
     Q_INVOKABLE void note(const QString &line);
 
+    // Where the viewer's own shortcuts are set (shortcuts.h).
+    QString shortcutsFile() const;
+
+    // Whether the window is the active one, as Session::setTyping says.
+    Q_INVOKABLE void setTyping(bool typing);
+    // The window has the keys, as Session::sendKeysHere says.
+    void sendKeysHere();
     bool sendInput(const QByteArray &message);
     bool sendHover(const QByteArray &message);
 

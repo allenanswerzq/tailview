@@ -71,23 +71,26 @@ void PointerWatch::look() {
     m_looking = true;
     m_hyprland->request("j/monitors", [this](bool ok, const QByteArray &reply) {
         QHash<QString, QRectF> screens;
+        QString focused;
         if (ok) {
             for (const QJsonValue &value : QJsonDocument::fromJson(reply).array()) {
                 const QJsonObject monitor = value.toObject();
                 QSizeF size(monitor.value("width").toDouble(), monitor.value("height").toDouble());
                 if (monitor.value("transform").toInt() % 2 == 1)
                     size.transpose();
+                if (monitor.value("focused").toBool())
+                    focused = monitor.value("name").toString();
                 const double scale = monitor.value("scale").toDouble(1);
                 if (scale > 0)
                     screens.insert(monitor.value("name").toString(),
                                    QRectF({monitor.value("x").toDouble(), monitor.value("y").toDouble()}, size / scale));
             }
         }
-        m_hyprland->request("j/cursorpos", [this, screens](bool ok, const QByteArray &reply) {
+        m_hyprland->request("j/cursorpos", [this, screens, focused](bool ok, const QByteArray &reply) {
             m_looking = false;
             const QJsonObject at = QJsonDocument::fromJson(reply).object();
             if (ok && at.contains("x") && at.contains("y") && !screens.isEmpty())
-                emit seen({at.value("x").toDouble(), at.value("y").toDouble()}, screens);
+                emit seen({at.value("x").toDouble(), at.value("y").toDouble()}, screens, focused);
             if (std::exchange(m_again, false))
                 look();
         });

@@ -24,6 +24,11 @@ constexpr quint32 kXkbOffset = 8;
 // loses the keys.
 constexpr int kKeyboardPollMs = 100;
 
+// Caps Lock let go of within this long was a tap. Held longer on its own, it
+// was for a shortcut that never came.
+constexpr quint64 kCapsTapMs = 300;
+const QByteArray kCaps = QByteArrayLiteral("CapsLock");
+
 // The compositor counts in 256ths of a pixel.
 constexpr double kRestSlack = 0.02;
 
@@ -48,6 +53,7 @@ RemoteInput::RemoteInput(QQuickItem *parent) : QQuickItem(parent) {
     });
     m_keyboardPoll.setInterval(kKeyboardPollMs);
     connect(&m_keyboardPoll, &QTimer::timeout, this, &RemoteInput::pollKeyboard);
+    m_shortcuts = shortcuts::load();
 }
 
 RemoteInput::~RemoteInput() = default;
@@ -65,7 +71,24 @@ void RemoteInput::setTarget(QObject *target) {
     m_backend = typed;
     if (m_backend)
         connect(m_backend, &Backend::pointerMoved, this, &RemoteInput::pointerMoved);
+    loadShortcuts();
     emit targetChanged();
+}
+
+QVariantMap RemoteInput::shortcutTexts() const {
+    using shortcuts::Action;
+    return {{"shortcutsHere", m_shortcuts.value(Action::ShortcutsHere).text()},
+            {"fullScreen", m_shortcuts.value(Action::FullScreen).text()},
+            {"disconnect", m_shortcuts.value(Action::Disconnect).text()},
+            {"numbers", m_shortcuts.value(Action::Numbers).text()}};
+}
+
+void RemoteInput::loadShortcuts() {
+    const shortcuts::Shortcuts loaded = shortcuts::load(m_backend ? m_backend->shortcutsFile() : QString());
+    if (loaded == m_shortcuts)
+        return;
+    m_shortcuts = loaded;
+    emit shortcutsChanged();
 }
 
 void RemoteInput::setContentRect(const QRectF &rect) {
@@ -80,11 +103,14 @@ void RemoteInput::setActive(bool active) {
         return;
     if (!active) {
         releaseAll();
+        m_caps = Caps::NotHere;
         m_keyboardPoll.stop();
         m_keyboardWatch.reset();
         m_pointerWarp.reset();
     }
     m_active = active;
+    if (active)
+        loadShortcuts();
     // A host that hears from this viewer for the first time learns where the
     // pointer is, wherever it rests.
     m_restsAt.reset();
@@ -231,8 +257,9 @@ void RemoteInput::releaseKeys() {
 }
 
 void RemoteInput::keyboardLeft() {
-    // Chord keys let go of elsewhere would swallow their next press here.
+    // A shortcut's keys let go of elsewhere would swallow their next press here.
     m_swallowed.clear();
+    m_caps = Caps::NotHere;
     releaseKeys();
 }
 
@@ -244,6 +271,13 @@ void RemoteInput::keyboardEntered(const QSet<quint32> &held) {
         else
             it = m_swallowed.erase(it);
     }
+    // Caps Lock held since before is no tap, but may still start a shortcut.
+    if (!held.contains(protocol::evdevCode(kCaps)))
+        m_caps = Caps::NotHere;
+    else if (shortcuts::useCaps(m_shortcuts) && !capsDown())
+        m_caps = Caps::Used;
+    if (m_backend)
+        m_backend->sendKeysHere();
     const QSet<QByteArray> keys = m_heldKeys;
     for (const QByteArray &code : keys) {
         if (held.contains(protocol::evdevCode(code)))
@@ -274,25 +308,48 @@ bool RemoteInput::event(QEvent *event) {
     return QQuickItem::event(event);
 }
 
-bool RemoteInput::chord(QKeyEvent *event) {
-    const Qt::KeyboardModifiers held = event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier);
-    if (held != (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier))
+bool RemoteInput::capsDown() const {
+    return m_caps != Caps::NotHere || m_heldKeys.contains(kCaps);
+}
+
+void RemoteInput::sendCaps(protocol::Time time) {
+    if (m_caps == Caps::NotHere)
+        return;
+    m_caps = Caps::NotHere;
+    m_heldKeys.insert(kCaps);
+    send(protocol::key(true, kCaps, modifiers(), false, time));
+}
+
+void RemoteInput::letGoOfCaps(const QKeyEvent *event) {
+    const bool tap = m_caps == Caps::Waiting && event->timestamp() - m_capsSince <= kCapsTapMs;
+    if (tap && m_stalled)
+        ++m_dropped;
+    if (tap && !m_stalled) {
+        sendCaps(when(event));
+        m_heldKeys.remove(kCaps);
+        send(protocol::key(false, kCaps, modifiers(), false, when(event)));
+    }
+    m_caps = Caps::NotHere;
+}
+
+bool RemoteInput::shortcut(const QKeyEvent *event) {
+    const std::optional<shortcuts::Action> action = shortcuts::pressed(m_shortcuts, *event, capsDown());
+    if (!action)
         return false;
-    const int key = event->key();
-    if (key != Qt::Key_Q && key != Qt::Key_Z && key != Qt::Key_F && key != Qt::Key_S)
-        return false;
-    // The host saw Ctrl, Alt and Shift go down; it sees them go up before
+    // The host may have seen modifiers go down; it sees them go up before
     // anything changes here.
+    if (capsDown())
+        m_caps = Caps::Used;
     releaseAll();
-    m_swallowed.insert(event->nativeScanCode() ? int(event->nativeScanCode()) : key);
-    switch (key) {
-    case Qt::Key_Q: emit disconnectRequested(); break;
-    case Qt::Key_Z:
+    m_swallowed.insert(event->nativeScanCode() ? int(event->nativeScanCode()) : event->key());
+    switch (*action) {
+    case shortcuts::Action::Disconnect: emit disconnectRequested(); break;
+    case shortcuts::Action::ShortcutsHere:
         setCapturing(!m_capturing);
         emit captureToggled();
         break;
-    case Qt::Key_F: emit fullScreenRequested(); break;
-    case Qt::Key_S: emit statsRequested(); break;
+    case shortcuts::Action::FullScreen: emit fullScreenRequested(); break;
+    case shortcuts::Action::Numbers: emit statsRequested(); break;
     }
     return true;
 }
@@ -306,16 +363,22 @@ void RemoteInput::keyPressEvent(QKeyEvent *event) {
     if (event->isAutoRepeat())
         return; // The host's desktop repeats a held key itself.
     pollKeyboard();
-    if (chord(event))
+    if (shortcut(event))
         return;
     const quint32 scanCode = event->nativeScanCode();
     const QByteArray code = scanCode > kXkbOffset ? protocol::domCode(scanCode - kXkbOffset) : QByteArray();
     if (code.isEmpty() || m_heldKeys.contains(code))
         return;
+    if (code == kCaps && shortcuts::useCaps(m_shortcuts)) {
+        m_caps = Caps::Waiting;
+        m_capsSince = event->timestamp();
+        return;
+    }
     if (m_stalled) {
         ++m_dropped;
         return;
     }
+    sendCaps(when(event));
     m_heldKeys.insert(code);
     send(protocol::key(true, code, modifiers(), false, when(event)));
 }
@@ -332,6 +395,10 @@ void RemoteInput::keyReleaseEvent(QKeyEvent *event) {
     if (m_swallowed.remove(scanCode ? int(scanCode) : event->key()))
         return;
     const QByteArray code = scanCode > kXkbOffset ? protocol::domCode(scanCode - kXkbOffset) : QByteArray();
+    if (code == kCaps && m_caps != Caps::NotHere) {
+        letGoOfCaps(event);
+        return;
+    }
     if (!m_heldKeys.remove(code))
         return;
     send(protocol::key(false, code, modifiers(), false, when(event)));
@@ -355,6 +422,7 @@ void RemoteInput::mousePressEvent(QMouseEvent *event) {
         m_moveOwed = true;
         return;
     }
+    sendCaps(when(event));
     m_heldButtons.insert(button);
     send(protocol::pointerMove(m_position.x(), m_position.y(), modifiers(), ++m_sequence, when(event)));
     send(protocol::pointerButton(true, button, m_position.x(), m_position.y(), modifiers(), ++m_sequence,
@@ -444,6 +512,7 @@ void RemoteInput::wheelEvent(QWheelEvent *event) {
         return;
     if (m_stalled)
         return;
+    sendCaps(when(event));
     const QPointF at = remote(event->position());
     send(protocol::wheel(at.x(), at.y(), float(delta.x()), float(delta.y()), modifiers(), notches, when(event)));
 }

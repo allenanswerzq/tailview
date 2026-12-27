@@ -39,6 +39,7 @@ std::optional<LinkWatch::Beat> LinkWatch::readBeat(const QJsonObject &message) {
     beat.locked = flag(message, "locked");
     beat.screenOn = flag(message, "screenOn");
     beat.resizing = flag(message, "resizing");
+    beat.keys = flag(message, "keys");
     return beat;
 }
 
@@ -51,12 +52,20 @@ const char *LinkWatch::name(Status status) {
     case Status::Locked: return "locked";
     case Status::Asleep: return "asleep";
     case Status::Slow: return "slow";
+    case Status::KeysElsewhere: return "keysElsewhere";
     }
     return "fine";
 }
 
 void LinkWatch::reset() {
+    const bool typing = m_typing;
     *this = LinkWatch();
+    m_typing = typing;
+}
+
+void LinkWatch::setTyping(bool typing) {
+    m_typing = typing;
+    m_keysGoneBeats = 0;
 }
 
 qint64 LinkWatch::beat(const Beat &beat, qint64 nowMs, quint64 pictures) {
@@ -70,6 +79,7 @@ qint64 LinkWatch::beat(const Beat &beat, qint64 nowMs, quint64 pictures) {
     }
     m_lastBeatMs = nowMs;
     m_last = beat;
+    m_keysGoneBeats = m_typing && beat.keys == 0 ? m_keysGoneBeats + 1 : 0;
     m_pictures = std::max(m_pictures, pictures);
 
     // Pictures the host had sent by the beat before this one have had a beat's
@@ -161,6 +171,9 @@ LinkWatch::Status LinkWatch::status(qint64 nowMs) const {
         return Status::Slow;
     if (m_last.locked == 1)
         return Status::Locked;
+    // One beat may have left just before the keys came.
+    if (m_keysGoneBeats >= 2)
+        return Status::KeysElsewhere;
     return Status::Fine;
 }
 

@@ -38,7 +38,7 @@ import wlinput  # noqa: E402
 
 REMOTE_DIR = "/tmp/tvstress"
 HARNESS = "tvstress-"
-CHORD = ("ControlLeft", "AltLeft", "ShiftLeft")  # Tailview's own, with Q, Z, F or S
+CHORD = ("CapsLock",)  # Tailview's own, with Q, Enter, F or S
 
 # How often each thing happens, against the others.
 WEIGHTS = {
@@ -486,7 +486,7 @@ class Stress:
         """True when a chord would do something on the host we must not do."""
         keys = tuple(keys)
         names = set(keys)
-        if names >= set(CHORD) and keys[-1] in ("q", "z", "f", "s"):
+        if names >= set(CHORD) and keys[-1] in ("q", "Enter", "f", "s"):
             return True  # Tailview's own; pressed on purpose elsewhere
         if {"ControlLeft", "AltLeft"} <= names and (keys[-1].startswith("F") and keys[-1][1:].isdigit()
                                                      or keys[-1] in ("Delete", "Backspace")):
@@ -983,7 +983,7 @@ class Stress:
         return {}
 
     def a_tailview_capture(self):
-        self.tailview("z")
+        self.tailview("Enter")
         self.capture_flips += 1
         return {"capturing": self.capture_flips % 2 == 0}
 

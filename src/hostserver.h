@@ -96,9 +96,13 @@ public:
         using ScreenResized = std::function<void(const QString &error)>;
         std::function<void(const ScreenSpec &spec, ScreenMade done)> makeScreen;
         std::function<void(const QString &display, const ScreenSpec &spec, ScreenResized done)> resizeScreen;
-        std::function<void(const QString &display)> removeScreen;
+        // done, if there is one, runs once the screen has gone.
+        std::function<void(const QString &display, std::function<void()> done)> removeScreen;
         // Whether the session is locked and a display asleep, where the host can tell.
         std::function<DesktopState(const QString &display)> desktopState;
+        // Gives a display's window in use the desktop's keys, where the host
+        // can; done runs once it has them.
+        std::function<void(const QString &display, std::function<void()> done)> focusDisplay;
     };
 
     HostServer(const Options &options, Hooks hooks, QObject *parent = nullptr);
@@ -112,9 +116,10 @@ public:
     int sessionCount() const { return int(m_sessions.size()); }
     // The displays viewers watch, each once.
     QStringList watched() const;
-    // Where the desktop has its pointer, and each of its screens. False when
-    // it is too early to say whether a viewer has to hear of it.
-    bool pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens);
+    // Where the desktop has its pointer, and each of its screens, and which of
+    // them has the keys. False when it is too early to say whether a viewer
+    // has to hear of the pointer.
+    bool pointerSeen(const QPointF &pointer, const QHash<QString, QRectF> &screens, const QString &focused = {});
     bool canMakeScreens() const { return m_hooks.makeScreen && m_hooks.resizeScreen && m_hooks.removeScreen; }
 
 signals:
@@ -139,6 +144,15 @@ private:
     void startSession(QTcpSocket *socket, const QJsonObject &offer, const StreamRequest &request,
                       const QString &codec, const QString &screen, const ScreenSpec &spec);
     void resizeScreen(HostSession *session, const ScreenSpec &wanted);
+    // A desktop has one keyboard focus, and what a viewer types goes there,
+    // not to the screen it watches. So the screen gets the focus as the
+    // viewer's window gets its own desktop's keys, and with a viewer's first
+    // key after anything from another viewer. In between, a shortcut that
+    // takes the keys to another screen meant to, and the viewer hears of it.
+    void giveKeys(HostSession *session);
+    // Takes a screen away. The desktop puts another in use then, which would
+    // take the keys from a viewer that types on a screen that stays.
+    void removeScreen(const QString &screen);
     // A screen whose viewer dropped out without a goodbye waits a while for
     // it to come back; unpark takes it back, or empty when there's none.
     void park(HostSession *session, const QString &screen);
@@ -153,6 +167,16 @@ private:
     QTcpServer m_server;
     TailnetGuard *m_guard = nullptr;
     QList<HostSession *> m_sessions;
+    // The one whose screen got the keys, or null when another viewer or the
+    // desktop may have moved them since.
+    HostSession *m_keysWith = nullptr;
+    // The one whose screen had the keys when no screen was going, and how many
+    // are going.
+    HostSession *m_typed = nullptr;
+    int m_removing = 0;
+    // The desktop's screens and the one with the keys, as last seen.
+    QHash<QString, QRectF> m_places;
+    QString m_focused;
     // What viewers asked before the codecs were known.
     std::vector<std::function<void()>> m_waiting;
     // The latest offer from each viewer, so one overtaken while its screen

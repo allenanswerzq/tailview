@@ -7,6 +7,7 @@
 
 #include <QElapsedTimer>
 #include <QHostAddress>
+#include <QList>
 #include <QObject>
 #include <QPointF>
 #include <QRectF>
@@ -80,6 +81,13 @@ public:
     // viewer when the desktop moved it, so the viewer's own pointer goes
     // along. False when the viewer moved it too lately to say.
     bool pointerSeen(const QPointF &pointer, const QRectF &screen);
+    // Whether a window on this viewer's screen has the desktop's keys, for the
+    // beats; nothing when that can't be told.
+    void setKeysHere(std::optional<bool> here) { m_keysHere = here; }
+    // Keeps the viewer's input until goOn(), or a moment, while the desktop
+    // gives its screen the keys.
+    void waitForKeys();
+    void goOn();
     // Where the beats learn whether the session is locked and the screen asleep.
     void setDesktopState(std::function<DesktopState(const QString &display)> state) {
         m_desktopState = std::move(state);
@@ -93,6 +101,11 @@ signals:
     void screenWanted(const ScreenSpec &spec);
     // The viewer pressed a key, which may move the desktop's pointer.
     void keyPressed();
+    // The viewer's window has its own desktop's keys.
+    void keysWanted();
+    // Input comes next, a key going down or anything else: the last chance to
+    // give this viewer's screen the keys first.
+    void inputComes(bool key);
 
 private:
     // Pictures sent, counted on the source's thread.
@@ -109,6 +122,8 @@ private:
     void connectionState(int state);
     void channelArrived(const std::shared_ptr<rtc::DataChannel> &channel);
     void textArrived(const QString &text);
+    void inputArrived(const protocol::InputEvent &event, int64_t arrivedUs);
+    void hand(const protocol::InputEvent &event, int64_t arrivedUs);
     void videoOpened();
     void sourceFailed(const QString &why);
     void sendText(const QString &text);
@@ -135,6 +150,10 @@ private:
     QElapsedTimer m_clock;
     std::shared_ptr<Sent> m_sent;
     std::function<DesktopState(const QString &)> m_desktopState;
+    std::optional<bool> m_keysHere;
+    // Input that waits for the screen to have the keys, with when it came.
+    QList<std::pair<protocol::InputEvent, int64_t>> m_waiting;
+    QTimer m_waitLimit;
     qint64 m_beatSeq = 0;
     qint64 m_lastBeatMs = -1;
     qint64 m_lastPingMs = -1;

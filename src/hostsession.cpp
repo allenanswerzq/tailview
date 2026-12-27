@@ -30,6 +30,9 @@ constexpr int kPingGapMs = 2500;
 // The desktop's pointer is where the viewer put it until this long after the
 // viewer's last move, which takes a moment to get there.
 constexpr int64_t kPointerRestUs = 100000;
+// Giving a screen the keys takes the desktop a few milliseconds; a desktop that
+// doesn't answer holds a viewer's input this long at most.
+constexpr int kWaitForKeysMs = 200;
 // Two places on the screen this close are one, in pixels of its layout.
 constexpr double kPointerSlack = 2;
 
@@ -131,6 +134,8 @@ HostSession::HostSession(const QString &id, const QString &clientId, const Strea
     connect(&m_gatherLimit, &QTimer::timeout, this, &HostSession::gathered);
     connect(&m_connectLimit, &QTimer::timeout, this, [this] { end(QStringLiteral("The viewer never connected.")); });
     connect(&m_dropLimit, &QTimer::timeout, this, [this] { end(QStringLiteral("The viewer went away.")); });
+    m_waitLimit.setSingleShot(true);
+    connect(&m_waitLimit, &QTimer::timeout, this, &HostSession::goOn);
     m_beat.setTimerType(Qt::PreciseTimer);
     connect(&m_beat, &QTimer::timeout, this, &HostSession::beat);
     connect(&m_summary, &QTimer::timeout, this, &HostSession::summarize);
@@ -191,13 +196,7 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
                     if (const auto event = protocol::parse(bytes)) {
                         // When it came, before the main loop gets to it.
                         const int64_t arrived = PacedInput::nowUs();
-                        later([self, event = *event, arrived] {
-                            if (!self->m_input || self->m_ended)
-                                return;
-                            self->m_input->handle(event, arrived);
-                            if (event.type == protocol::InputEvent::Type::KeyDown)
-                                emit self->keyPressed();
-                        });
+                        later([self, event = *event, arrived] { self->inputArrived(event, arrived); });
                     }
                 }
             });
@@ -308,6 +307,36 @@ void HostSession::channelArrived(const std::shared_ptr<rtc::DataChannel> &channe
     beat();
 }
 
+void HostSession::inputArrived(const protocol::InputEvent &event, int64_t arrivedUs) {
+    if (!m_input || m_ended)
+        return;
+    if (!m_waitLimit.isActive())
+        emit inputComes(event.type == protocol::InputEvent::Type::KeyDown);
+    if (m_waitLimit.isActive())
+        m_waiting.append({event, arrivedUs});
+    else
+        hand(event, arrivedUs);
+}
+
+void HostSession::hand(const protocol::InputEvent &event, int64_t arrivedUs) {
+    m_input->handle(event, arrivedUs);
+    if (event.type == protocol::InputEvent::Type::KeyDown)
+        emit keyPressed();
+}
+
+void HostSession::waitForKeys() {
+    if (!m_ended)
+        m_waitLimit.start(kWaitForKeysMs);
+}
+
+void HostSession::goOn() {
+    m_waitLimit.stop();
+    const auto waiting = std::exchange(m_waiting, {});
+    for (const auto &[event, arrivedUs] : waiting)
+        if (m_input && !m_ended)
+            hand(event, arrivedUs);
+}
+
 void HostSession::textArrived(const QString &text) {
     if (text == QLatin1String("request-keyframe") && m_source && m_started) {
         ++m_keyframeAsks;
@@ -324,6 +353,11 @@ void HostSession::textArrived(const QString &text) {
             say(QStringLiteral("No ping from the viewer for %1 ms").arg(now - m_lastPingMs));
         m_lastPingMs = now;
         ++m_pings;
+        return;
+    }
+    if (type == QLatin1String("keys")) {
+        if (!m_ended)
+            emit keysWanted();
         return;
     }
     if (type == QLatin1String("screen") && !m_screen.isEmpty() && !m_ended) {
@@ -466,6 +500,8 @@ void HostSession::end(const QString &why) {
     m_gatherLimit.stop();
     m_connectLimit.stop();
     m_dropLimit.stop();
+    m_waitLimit.stop();
+    m_waiting.clear();
     if (m_source)
         m_source->stop();
     if (m_input)
@@ -510,6 +546,8 @@ void HostSession::beat() {
     }
     if (!m_screen.isEmpty())
         beat["resizing"] = m_resizing;
+    if (m_keysHere)
+        beat["keys"] = *m_keysHere;
     sendText(compact(beat));
 }
 

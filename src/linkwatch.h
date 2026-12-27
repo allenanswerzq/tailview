@@ -18,7 +18,7 @@
 class LinkWatch {
 public:
     // When more than one holds, the one listed first after Fine.
-    enum class Status { Fine, Stalled, Resizing, PictureLost, Asleep, Slow, Locked };
+    enum class Status { Fine, Stalled, Resizing, PictureLost, Asleep, Slow, Locked, KeysElsewhere };
 
     struct Beat {
         qint64 seq = -1;
@@ -30,6 +30,8 @@ public:
         int locked = -1;
         int screenOn = -1;
         int resizing = -1;
+        // Whether a window on the screen watched has the desktop's keys.
+        int keys = -1;
     };
     // Nothing when the message isn't a beat.
     static std::optional<Beat> readBeat(const QJsonObject &message);
@@ -46,6 +48,9 @@ public:
     // since the one before, or -1 for the first.
     qint64 beat(const Beat &beat, qint64 nowMs, quint64 pictures);
     void roundTrip(int ms, qint64 nowMs);
+    // Whether the viewer's window is the one typed in. Where the host has the
+    // keys matters only then, and only from then on: it moves them along.
+    void setTyping(bool typing);
     // The counters as they stand: pictures shown, packets come and lost for good.
     void video(quint64 pictures, quint64 packets, quint64 lost, qint64 nowMs);
 
@@ -82,6 +87,9 @@ private:
 
     Beat m_last;
     qint64 m_lastBeatMs = -1;
+    bool m_typing = true;
+    // Beats in a row that had the keys on another screen, while typing.
+    int m_keysGoneBeats = 0;
     double m_jitterMs = 0;
     std::deque<Seen> m_seen;
     bool m_pictureLost = false;

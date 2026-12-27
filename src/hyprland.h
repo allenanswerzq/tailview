@@ -28,6 +28,8 @@ public:
     static QString instanceFolder();
     // text as a Lua string literal.
     static QByteArray lua(const QString &text);
+    // The request that gives a monitor the keys: lua from 0.57 on.
+    static QByteArray focusMonitor(bool lua, const QString &monitor);
 
     bool isAvailable() const;
     const QString &folder() const { return m_folder; }

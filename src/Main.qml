@@ -14,7 +14,10 @@ ApplicationWindow {
     minimumWidth: 320
     minimumHeight: 180
     visible: true
-    title: watching && backend.displayName !== "" ? backend.hostName + " · " + backend.displayName : "Tailview"
+    // The mark in front says that this computer has its shortcuts back. It is
+    // never translated: what remaps keys here can go by it (README.md).
+    title: watching && backend.displayName !== ""
+           ? (streaming && !remoteInput.capturing ? "⌂ " : "") + backend.hostName + " · " + backend.displayName : "Tailview"
     color: watching ? "black" : theme.background
 
     Material.theme: theme.light ? Material.Light : Material.Dark
@@ -68,6 +71,23 @@ ApplicationWindow {
         toastTimer.restart()
     }
 
+    // What the shortcuts here are, a line each; one turned off has none.
+    function shortcutLines() {
+        const keys = remoteInput.shortcuts
+        const lines = []
+        if (backend.android)
+            lines.push(qsTr("Right click goes back, middle click goes home"))
+        if (keys.shortcutsHere !== "" && !backend.android)
+            lines.push(qsTr("%1 gives this computer its shortcuts back").arg(keys.shortcutsHere))
+        if (keys.fullScreen !== "" && !backend.android)
+            lines.push(qsTr("%1 fills the screen").arg(keys.fullScreen))
+        if (keys.disconnect !== "")
+            lines.push(qsTr("%1 disconnects").arg(keys.disconnect))
+        if (keys.numbers !== "" && !backend.android)
+            lines.push(qsTr("%1 shows the numbers").arg(keys.numbers))
+        return lines.join("\n")
+    }
+
     // What the chip over the picture says while the link has trouble.
     function linkText() {
         const host = backend.hostName
@@ -78,13 +98,19 @@ ApplicationWindow {
         case "locked": return qsTr("%1 is locked").arg(host)
         case "asleep": return qsTr("The screen on %1 is asleep").arg(host)
         case "slow": return qsTr("The connection to %1 is slow").arg(host)
+        case "keysElsewhere": return qsTr("What you type goes to another screen on %1; click here to type on this one").arg(host)
         }
         return ""
     }
 
     // For the log, should the window be what went wrong.
     onVisibilityChanged: if (watching) backend.note("Window " + ["hidden", "shown", "windowed", "minimized", "maximized", "full screen"][win.visibility])
-    onActiveChanged: if (watching) backend.note(active ? "Window has the keyboard" : "Window lost the keyboard")
+    onActiveChanged: {
+        if (!watching)
+            return
+        backend.note(active ? "Window has the keyboard" : "Window lost the keyboard")
+        backend.setTyping(active)
+    }
 
     onWatchingChanged: {
         if (!watching) {
@@ -97,11 +123,10 @@ ApplicationWindow {
     }
     onStreamingChanged: {
         if (streaming) {
+            backend.setTyping(active)
             fitToPicture()
             remoteInput.forceActiveFocus()
-            toast(backend.android
-                  ? qsTr("Right click goes back, middle click goes home, and Ctrl+Alt+Shift with Q disconnects")
-                  : qsTr("Ctrl+Alt+Shift with Q disconnects, Z frees the desktop's shortcuts, F fills the screen, S shows the numbers"))
+            toast(shortcutLines())
         }
     }
 
@@ -429,7 +454,8 @@ ApplicationWindow {
             onFullScreenRequested: win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen()
             onStatsRequested: win.showStats = !win.showStats
             onCaptureToggled: win.toast(capturing ? qsTr("Shortcuts go to %1").arg(backend.hostName)
-                                                  : qsTr("The desktop has its shortcuts back"))
+                                                  : qsTr("This computer has its shortcuts back") + "\n"
+                                                    + qsTr("%1 sends them to %2 again").arg(shortcuts.shortcutsHere).arg(backend.hostName))
             onDroppedWhileStalled: count => win.toast(qsTr("%n keys and clicks made while the connection stalled were left out", "", count))
         }
 
@@ -825,6 +851,7 @@ ApplicationWindow {
     Popup {
         id: help
         objectName: "help"
+        onAboutToShow: remoteInput.loadShortcuts()
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -836,6 +863,11 @@ ApplicationWindow {
         }
 
         ColumnLayout {
+            id: helpRows
+
+            // As wide as the longest shortcut, whatever they are set to.
+            property real keysWidth: 96
+
             spacing: 8
             // A popup is not an Item and doesn't inherit the window's
             // mirroring, so its content opts in.
@@ -851,18 +883,19 @@ ApplicationWindow {
                     { keys: "R", action: qsTr("Look for hosts again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") },
-                    { keys: "", action: qsTr("While watching, with Ctrl+Alt+Shift held:") },
-                    { keys: "Q", action: qsTr("Disconnect") },
-                    { keys: "Z", action: qsTr("Give the desktop its shortcuts back, or take them again") },
-                    { keys: "F", action: qsTr("Full screen") },
-                    { keys: "S", action: qsTr("Show or hide the numbers") }
-                ]
+                    { keys: "", heading: true, action: qsTr("While watching:") },
+                    { keys: remoteInput.shortcuts.shortcutsHere, action: qsTr("Give this computer its shortcuts back, or send them again") },
+                    { keys: remoteInput.shortcuts.fullScreen, action: qsTr("Full screen") },
+                    { keys: remoteInput.shortcuts.disconnect, action: qsTr("Disconnect") },
+                    { keys: remoteInput.shortcuts.numbers, action: qsTr("Show or hide the numbers") }
+                ].filter(row => row.heading || row.keys !== "")
                 delegate: RowLayout {
                     required property var modelData
                     spacing: 24
 
                     Label {
-                        Layout.preferredWidth: 72
+                        onImplicitWidthChanged: helpRows.keysWidth = Math.max(helpRows.keysWidth, implicitWidth)
+                        Layout.preferredWidth: helpRows.keysWidth
                         visible: modelData.keys !== ""
                         text: modelData.keys
                         horizontalAlignment: Text.AlignLeft
