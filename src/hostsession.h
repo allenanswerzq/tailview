@@ -88,6 +88,20 @@ public:
     // gives its screen the keys.
     void waitForKeys();
     void goOn();
+    // Whether this host has sound to send, and whether the viewer wants it.
+    // Before answer().
+    void offerSound(bool has, bool wanted) {
+        m_hasSound = has;
+        m_soundWanted = wanted;
+    }
+    bool hearsSound() const;
+    // Sends it a packet of the sound, from any thread, for as long as the
+    // session is there.
+    using SendSound = std::function<void(const std::vector<uint8_t> &payload, uint32_t timestamp)>;
+    SendSound soundSender() const;
+    // The computer that watches, by its address.
+    QString peer() const { return m_peer; }
+    void setPeer(const QString &peer) { m_peer = peer; }
     // Where the beats learn whether the session is locked and the screen asleep.
     void setDesktopState(std::function<DesktopState(const QString &display)> state) {
         m_desktopState = std::move(state);
@@ -103,6 +117,8 @@ signals:
     void keyPressed();
     // The viewer's window has its own desktop's keys.
     void keysWanted();
+    // hearsSound() may have changed.
+    void soundChanged();
     // Input comes next, a key going down or anything else: the last chance to
     // give this viewer's screen the keys first.
     void inputComes(bool key);
@@ -116,6 +132,8 @@ private:
         std::atomic<int64_t> lastUs{0};
         // When a resize was done, until the first picture after it.
         std::atomic<int64_t> resizedUs{0};
+        // Packets of sound.
+        std::atomic<uint64_t> sound{0};
     };
 
     void gathered();
@@ -133,12 +151,14 @@ private:
 
     QString m_id;
     QString m_clientId;
+    QString m_peer;
     StreamRequest m_request;
     QString m_screen;
     std::unique_ptr<VideoSource> m_source;
     std::unique_ptr<PacedInput> m_input;
     std::shared_ptr<rtc::PeerConnection> m_pc;
     std::shared_ptr<rtc::Track> m_video;
+    std::shared_ptr<rtc::Track> m_sound;
     std::shared_ptr<rtc::DataChannel> m_inputChannel;
     std::vector<std::shared_ptr<rtc::DataChannel>> m_channels;
     Answered m_answered;
@@ -171,6 +191,9 @@ private:
     uint64_t m_summaryFrames = 0;
     uint64_t m_summaryKeyframes = 0;
     uint64_t m_summaryBytes = 0;
+    uint64_t m_summarySound = 0;
+    bool m_hasSound = false;
+    bool m_soundWanted = false;
     bool m_started = false;
     bool m_ended = false;
     // Whether this session still wants the calls its network thread posts.

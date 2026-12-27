@@ -44,6 +44,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString link READ link NOTIFY linkChanged)
     // How long the host hasn't been heard from, while stalled.
     Q_PROPERTY(int linkSeconds READ linkSeconds NOTIFY linkChanged)
+    // Where the watched computer's sound plays: here, there, or empty when it
+    // has none to send.
+    Q_PROPERTY(QString sound READ sound NOTIFY soundChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -65,6 +68,7 @@ public:
     bool cursorEmbedded() const { return m_cursorEmbedded; }
     QString link() const;
     int linkSeconds() const;
+    QString sound() const;
 
     Q_INVOKABLE void refresh();
     // Starts watching the display on this row. viewer is where the picture
@@ -85,6 +89,8 @@ public:
     Q_INVOKABLE bool addHost(const QString &address);
     Q_INVOKABLE void removeHost(int row);
     Q_INVOKABLE void dismissMessage();
+    // Has the sound play here instead of there, or the other way round.
+    Q_INVOKABLE void moveSound();
     // What in the window shows the pictures.
     Q_INVOKABLE void showOn(RemotePicture *screen);
     // A line for the log, about the window.
@@ -115,6 +121,7 @@ signals:
     void statsChanged();
     void cursorChanged();
     void linkChanged();
+    void soundChanged();
     // The Android device chosen won't let this computer in yet: closed,
     // unpaired, asking or wrongCode, as PhoneFinder::Trouble has them.
     void phoneSetupNeeded(const QString &trouble);
@@ -171,6 +178,7 @@ private:
     // The log hears how watching goes every so often.
     qint64 m_lastSummaryMs = -1;
     VideoReceiver::Stats m_summaryVideo;
+    SoundReceiver::Stats m_summarySound;
     uint64_t m_summaryDecoded = 0;
     uint64_t m_summaryDropped = 0;
     uint64_t m_summaryFailed = 0;

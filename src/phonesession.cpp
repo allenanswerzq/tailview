@@ -317,7 +317,7 @@ void PhoneSession::echoed(const QByteArray &line) {
 }
 
 Session::Stats PhoneSession::stats() const {
-    return {m_reader.stats(), m_watch.roundTripMs()};
+    return {m_reader.stats(), {}, m_watch.roundTripMs()};
 }
 
 bool PhoneSession::sendInput(const QByteArray &message) {

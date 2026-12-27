@@ -40,6 +40,7 @@ public:
     };
     struct Stats {
         VideoReceiver::Stats video;
+        SoundReceiver::Stats sound;
         int roundTripMs = -1;
     };
 
@@ -72,6 +73,11 @@ public:
     // The viewer's window has its desktop's keys: what is typed now is for the
     // screen it shows, whichever screen there had the keys before.
     virtual void sendKeysHere() {}
+    // Whether the host has sound to send at all, and whether it plays here
+    // while it does, or there.
+    virtual bool hasSound() const { return false; }
+    virtual bool soundHere() const { return false; }
+    virtual void setSoundHere(bool) {}
     // Whether the viewer's window is the active one, as LinkWatch::setTyping says.
     void setTyping(bool typing);
 
@@ -85,6 +91,7 @@ signals:
     // The session ended on its own, and won't come back by itself.
     void ended(const QString &reason);
     void linkChanged();
+    void soundChanged();
 
 protected:
     // Starts one try at the session; the one before is gone by then.

@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "session.h"
+#include "soundplayer.h"
 
 class QNetworkAccessManager;
 
@@ -24,6 +25,13 @@ public:
     RtcSession *session() const { return m_rtc.get(); }
     // The session's first eight characters, as the host's log has them.
     QString tag() const override;
+
+    bool hasSound() const override { return m_hasSound; }
+    bool soundHere() const override { return m_soundHere; }
+    void setSoundHere(bool here) override;
+    // Has the sound go elsewhere than to this computer's speakers.
+    using MakeOutput = std::function<std::unique_ptr<SoundOutput>(SoundOutput::Read read, std::string *error)>;
+    void setOutput(MakeOutput make) { m_makeOutput = std::move(make); }
 
     bool sendInput(const QByteArray &message) override;
     void sendKeysHere() override;
@@ -44,6 +52,9 @@ private:
     // Before the first picture: opens the session should the screen there
     // sleep, and asks for a keyframe should the host's pictures not show.
     void awaitPicture(const LinkWatch::Beat &beat);
+    // There is something to hear: plays it, until there is no more.
+    void playSound();
+    void watchSound();
 
     QNetworkAccessManager *m_network;
     QString m_clientId;
@@ -53,4 +64,10 @@ private:
     QHash<qint64, qint64> m_pings;
     qint64 m_pingId = 0;
     qint64 m_firstBeatMs = -1;
+    MakeOutput m_makeOutput;
+    std::unique_ptr<SoundOutput> m_output;
+    QTimer m_soundWatch;
+    bool m_hasSound = false;
+    bool m_soundHere = true;
+    int m_soundFailures = 0;
 };

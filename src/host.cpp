@@ -26,6 +26,7 @@
 #include "log.h"
 #include "pointerwatch.h"
 #include "screenprocess.h"
+#include "soundsink.h"
 #include "virtualscreens.h"
 
 namespace {
@@ -114,9 +115,11 @@ int runHost(const QStringList &arguments) {
     const QCommandLineOption renderNodeOption(QStringLiteral("render-node"),
                                               QStringLiteral("The GPU to encode on, like /dev/dri/renderD128 (the first that can: a card before the one in the processor)."),
                                               QStringLiteral("path"));
+    const QCommandLineOption noSoundOption(QStringLiteral("no-sound"),
+                                           QStringLiteral("Keeps the sound on this computer: viewers get the picture only."));
     const QCommandLineOption localOption(QStringLiteral("allow-local"),
                                          QStringLiteral("Lets this computer's own loopback watch too, for tests."));
-    parser.addOptions({portOption, addressOption, nameOption, renderNodeOption, localOption});
+    parser.addOptions({portOption, addressOption, nameOption, renderNodeOption, noSoundOption, localOption});
     parser.process(arguments);
     Log::open(QStringLiteral("host"));
     say(QStringLiteral("tailview %1 host starting; this log is %2").arg(QCoreApplication::applicationVersion(), Log::path()));
@@ -189,6 +192,8 @@ int runHost(const QStringList &arguments) {
         return std::make_unique<ScreenProcess>(request, *encoders);
     };
     hooks.input = [&desktop](const QString &display) { return desktop.createInput(display); };
+    if (!parser.isSet(noSoundOption))
+        hooks.sound = [] { return std::make_unique<SoundSink>(); };
     // Its own connection to Hyprland, so its questions never wait behind a
     // screen being made.
     Hyprland watchedHyprland;

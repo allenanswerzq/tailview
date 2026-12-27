@@ -116,6 +116,7 @@ lost, and 2 when the run could not start or had to stop.
   would.
 - badlink.py: the bad network test, below
 - loss.py: the lost pictures test, below
+- sound.py: the sound test, below
 
 ## Moving windows about
 
@@ -205,3 +206,21 @@ same link, which shows whether a change made a difference:
 --verbose adds what each viewer logged. The link needs no root: the test has
 a network and mount namespace of its own (unshare).
 
+## Sound
+
+sound.py needs no other computer either, and makes no sound. It runs a host
+on one agent display and the real viewer window on another, each with a
+PipeWire of its own that has one silent speaker, plays a tone on the host, and
+records what the viewer's speaker gets. The tone has to come at its pitch and
+without a break, the host's sound has to turn to Tailview and back when it
+should, also on Caps+M and when the viewer dies, and both have to get over
+their PipeWire starting over. It also prints what sound and picture cost each
+side.
+
+    tests/stress/sound.py --host-display wayland-agent-NNN \
+        --display wayland-agent-MMM --seconds 60
+
+The viewer's display can't be one you have borrowed, since its window gets no
+keys there. --host and --viewer try other builds, and --keep leaves the
+recordings and logs in a folder. It needs pipewire, wireplumber, dbus-daemon
+and grim.

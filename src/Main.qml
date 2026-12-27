@@ -85,6 +85,10 @@ ApplicationWindow {
             lines.push(qsTr("%1 disconnects").arg(keys.disconnect))
         if (keys.numbers !== "" && !backend.android)
             lines.push(qsTr("%1 shows the numbers").arg(keys.numbers))
+        if (keys.sound !== "" && backend.sound === "here")
+            lines.push(qsTr("%1 leaves the sound to %2").arg(keys.sound).arg(backend.hostName))
+        else if (keys.sound !== "" && backend.sound === "there")
+            lines.push(qsTr("%1 plays the sound here").arg(keys.sound))
         return lines.join("\n")
     }
 
@@ -453,6 +457,12 @@ ApplicationWindow {
             onDisconnectRequested: backend.stop()
             onFullScreenRequested: win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen()
             onStatsRequested: win.showStats = !win.showStats
+            onSoundRequested: {
+                backend.moveSound()
+                win.toast(backend.sound === "here" ? qsTr("The sound of %1 plays here").arg(backend.hostName)
+                        : backend.sound === "there" ? qsTr("The sound plays on %1").arg(backend.hostName)
+                                                    : qsTr("%1 sends no sound").arg(backend.hostName))
+            }
             onCaptureToggled: win.toast(capturing ? qsTr("Shortcuts go to %1").arg(backend.hostName)
                                                   : qsTr("This computer has its shortcuts back") + "\n"
                                                     + qsTr("%1 sends them to %2 again").arg(shortcuts.shortcutsHere).arg(backend.hostName))
@@ -527,7 +537,7 @@ ApplicationWindow {
                     s.hardware ? qsTr("Decoded on the GPU in %1 ms").arg(s.decodeMs || 0)
                                : qsTr("Decoded on the CPU in %1 ms").arg(s.decodeMs || 0),
                     qsTr("Packets lost: %1 · recovered: %2").arg(s.lost || 0).arg(s.recovered || 0)
-                ].join("\n")
+                ].concat(s.sound ? [qsTr("Sound waits %1 ms · gaps: %2").arg(s.soundWaitMs).arg(s.soundGaps)] : []).join("\n")
             }
         }
 
@@ -887,7 +897,8 @@ ApplicationWindow {
                     { keys: remoteInput.shortcuts.shortcutsHere, action: qsTr("Give this computer its shortcuts back, or send them again") },
                     { keys: remoteInput.shortcuts.fullScreen, action: qsTr("Full screen") },
                     { keys: remoteInput.shortcuts.disconnect, action: qsTr("Disconnect") },
-                    { keys: remoteInput.shortcuts.numbers, action: qsTr("Show or hide the numbers") }
+                    { keys: remoteInput.shortcuts.numbers, action: qsTr("Show or hide the numbers") },
+                    { keys: remoteInput.shortcuts.sound, action: qsTr("Play the sound here, or on the computer itself") }
                 ].filter(row => row.heading || row.keys !== "")
                 delegate: RowLayout {
                     required property var modelData

@@ -59,6 +59,21 @@ struct ReportBlock {
 };
 std::vector<uint8_t> receiverReport(uint32_t sender, const ReportBlock &block);
 
+// Sound that carries the packet before it once more (RFC 2198), so a lost
+// packet costs nothing when the next one comes.
+struct Block {
+    uint8_t payloadType = 0;
+    // How long before the packet's own time it plays, in its clock.
+    uint32_t ago = 0;
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+};
+// before is the packet before, which played ago earlier, or empty.
+std::vector<uint8_t> redundant(uint8_t payloadType, const std::vector<uint8_t> &data,
+                               const std::vector<uint8_t> &before, uint32_t ago);
+// What such a payload carries, the oldest first; the blocks point into it.
+std::vector<Block> blocks(const Packet &packet);
+
 // Extends 16-bit sequence numbers to a count that never wraps.
 class SequenceUnwrapper {
 public:

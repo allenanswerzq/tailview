@@ -26,7 +26,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -50,6 +52,10 @@
 #include "screenspec.h"
 #include "shortcuts.h"
 #include "scrcpy.h"
+#include "sound.h"
+#include "soundencoder.h"
+#include "soundplayer.h"
+#include "soundreceiver.h"
 #include "transportfeedback.h"
 #include "videodecoder.h"
 #include "videoencoder.h"
@@ -454,6 +460,183 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_stopping{false};
     std::atomic<bool> m_keyframe{false};
+};
+
+// 440 Hz at half the loudest, interleaved, from this sample on.
+constexpr double kTone = 440;
+std::vector<float> tone(int64_t from, size_t frames) {
+    std::vector<float> samples;
+    for (size_t i = 0; i < frames; ++i) {
+        const float sample = float(0.5 * std::sin(2 * M_PI * kTone * double(from + int64_t(i)) / sound::kRate));
+        samples.insert(samples.end(), {sample, sample});
+    }
+    return samples;
+}
+
+// What came out at the other end: how loud, how high, and how abrupt it was.
+struct Heard {
+    double level = 0;
+    double pitch = 0;
+    double step = 0;
+};
+Heard listen(const std::vector<float> &samples, size_t from = 0) {
+    Heard heard;
+    size_t first = 0, last = 0;
+    int waves = 0;
+    double sum = 0;
+    const auto at = [&](size_t i) { return double(samples[i * sound::kChannels]); };
+    const size_t frames = samples.size() / sound::kChannels;
+    for (size_t i = from; i < frames; ++i) {
+        sum += at(i) * at(i);
+        if (i == from)
+            continue;
+        heard.step = std::max(heard.step, std::abs(at(i) - at(i - 1)));
+        if (at(i - 1) < 0 && at(i) >= 0) {
+            if (waves++ == 0)
+                first = i;
+            last = i;
+        }
+    }
+    heard.level = frames > from ? std::sqrt(sum / double(frames - from)) : 0;
+    heard.pitch = waves > 1 ? double(waves - 1) * sound::kRate / double(last - first) : 0;
+    return heard;
+}
+
+// Sound from an encoder to a receiver over a network made up by the test, in
+// a time of its own: what plays, sent 10 ms at a time, heard 10 ms at a time.
+struct SoundLine {
+    // Of the nth packet: how long it takes, or below zero, that it's lost.
+    std::function<int64_t(int n)> takes = [](int) { return 1000; };
+    // What the sender's clock says a second is, and whether it plays.
+    double senderSecond = 1e6;
+    std::function<bool(int64_t us)> plays = [](int64_t) { return true; };
+
+    SoundReceiver receiver;
+    std::vector<float> out;
+    int sent = 0;
+    double slowest = 1, fastest = 1, rates = 0;
+    int reads = 0;
+
+    void run(int64_t us) {
+        const int64_t end = m_now + us;
+        for (; m_now < end; m_now += 1000) {
+            while (double(m_now) >= double(m_recorded) * senderSecond / sound::kRate) {
+                const std::vector<float> samples =
+                    plays(m_now) ? tone(m_recorded, sound::kFrame) : std::vector<float>(sound::kFrame * 2);
+                m_encoder.play(samples.data(), sound::kFrame, 5000000 + m_now);
+                m_recorded += sound::kFrame;
+            }
+            while (!m_underway.empty() && m_underway.begin()->first <= m_now) {
+                const auto packet = m_underway.extract(m_underway.begin());
+                rtp::Packet rtp;
+                rtp.timestamp = packet.mapped().first;
+                rtp.payload = packet.mapped().second.data();
+                rtp.payloadSize = packet.mapped().second.size();
+                receiver.receive(rtp, m_now);
+            }
+            if (m_now % 10000 != 0)
+                continue;
+            m_owed += sound::kFrame * m_rate;
+            const size_t frames = size_t(m_owed);
+            m_owed -= double(frames);
+            std::vector<float> samples(frames * sound::kChannels);
+            m_rate = receiver.read(samples.data(), frames, m_now);
+            out.insert(out.end(), samples.begin(), samples.end());
+            slowest = std::min(slowest, m_rate);
+            fastest = std::max(fastest, m_rate);
+            rates += m_rate;
+            ++reads;
+        }
+    }
+
+private:
+    int64_t m_now = 0;
+    int64_t m_recorded = 0;
+    double m_owed = 0;
+    double m_rate = 1;
+    std::multimap<int64_t, std::pair<uint32_t, std::vector<uint8_t>>> m_underway;
+    SoundEncoder m_encoder{[this](const std::vector<uint8_t> &payload, uint32_t timestamp) {
+        const int64_t time = takes(sent++);
+        if (time >= 0)
+            m_underway.insert({m_now + time, {timestamp, payload}});
+    }};
+};
+
+// A computer that plays the tone for as long as it is listened to.
+struct Playing {
+    std::atomic<int> starts{0};
+    std::atomic<int> stops{0};
+    std::function<void(const QString &)> fail;
+};
+class ToneSource : public SoundSource {
+public:
+    explicit ToneSource(std::shared_ptr<Playing> playing) : m_playing(std::move(playing)) {}
+    ~ToneSource() override { stop(); }
+
+    bool start(Sink sink, QString *) override {
+        ++m_playing->starts;
+        m_playing->fail = sink.failed;
+        m_thread = std::thread([this, sink = std::move(sink)] {
+            SoundEncoder encoder(sink.packet);
+            const auto start = std::chrono::steady_clock::now();
+            for (int64_t n = 0; !m_stopping; ++n) {
+                std::this_thread::sleep_until(start + std::chrono::milliseconds(10 * n));
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                encoder.play(tone(n * sound::kFrame, sound::kFrame).data(), sound::kFrame,
+                             std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+            }
+        });
+        return true;
+    }
+    void stop() override {
+        if (!m_thread.joinable())
+            return;
+        m_stopping = true;
+        m_thread.join();
+        ++m_playing->stops;
+    }
+
+private:
+    std::shared_ptr<Playing> m_playing;
+    std::thread m_thread;
+    std::atomic<bool> m_stopping{false};
+};
+
+// A viewer's speaker that keeps what it played.
+struct Tape {
+    std::vector<float> samples;
+    bool playing = false;
+    int made = 0;
+};
+class TapeOutput : public SoundOutput {
+public:
+    TapeOutput(std::shared_ptr<Tape> tape, Read read) : m_tape(std::move(tape)), m_read(std::move(read)) {
+        ++m_tape->made;
+        m_timer.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&m_timer, &QTimer::timeout, &m_timer, [this] {
+            const qint64 due = m_clock.nsecsElapsed() * sound::kRate / 1'000'000'000;
+            std::vector<float> samples(size_t(due - m_taken) * sound::kChannels);
+            m_taken = due;
+            m_read(samples.data(), samples.size() / sound::kChannels);
+            m_tape->samples.insert(m_tape->samples.end(), samples.begin(), samples.end());
+        });
+        setPlaying(true);
+    }
+    ~TapeOutput() override { m_tape->playing = false; }
+    void setPlaying(bool playing) override {
+        m_tape->playing = playing;
+        m_clock.start();
+        m_taken = 0;
+        playing ? m_timer.start(10) : m_timer.stop();
+    }
+    bool lost() const override { return false; }
+
+private:
+    std::shared_ptr<Tape> m_tape;
+    Read m_read;
+    QTimer m_timer;
+    QElapsedTimer m_clock;
+    qint64 m_taken = 0;
 };
 
 // Where the tests' host puts a viewer's keys and pointer: a list to look at.
@@ -1809,6 +1992,205 @@ private slots:
         QVERIFY(received->releases >= 1);
     }
 
+    void aPacketOfSoundCarriesTheOneBefore() {
+        const std::vector<uint8_t> before{1, 2, 3}, now{4, 5};
+        std::vector<uint8_t> payload = rtp::redundant(111, now, before, 480);
+        rtp::Packet packet;
+        const auto read = [&] {
+            packet.payload = payload.data();
+            packet.payloadSize = payload.size();
+            return rtp::blocks(packet);
+        };
+        QCOMPARE(int(payload[0]), 0x80 | 111);
+        std::vector<rtp::Block> blocks = read();
+        QCOMPARE(blocks.size(), size_t(2));
+        QCOMPARE(int(blocks[0].payloadType), 111);
+        QCOMPARE(blocks[0].ago, 480u);
+        QCOMPARE(std::vector<uint8_t>(blocks[0].data, blocks[0].data + blocks[0].size), before);
+        QCOMPARE(blocks[1].ago, 0u);
+        QCOMPARE(std::vector<uint8_t>(blocks[1].data, blocks[1].data + blocks[1].size), now);
+        // Cut short anywhere in what it carries, it is read as nothing.
+        payload.resize(7);
+        QVERIFY(read().empty());
+        payload.resize(3);
+        QVERIFY(read().empty());
+        // The first one has none before it, nor one too long to say so.
+        for (const std::vector<uint8_t> &none : {std::vector<uint8_t>(), std::vector<uint8_t>(1024)}) {
+            payload = rtp::redundant(111, now, none, 480);
+            blocks = read();
+            QCOMPARE(blocks.size(), size_t(1));
+            QCOMPARE(blocks[0].size, now.size());
+        }
+    }
+
+    void soundIsWholeThoughPacketsAreLostAndLate() {
+        SoundLine line;
+        // Every fifth is lost, and the others take 1 to 21 ms.
+        line.takes = [](int n) { return n % 5 == 4 ? int64_t(-1) : 1000 + int64_t(n) * 7919 % 20000; };
+        line.run(10000000);
+        QVERIFY2(line.sent > 990 && line.sent <= 1000, qPrintable(QString::number(line.sent)));
+        QCOMPARE(line.receiver.stats().gaps, uint64_t(0));
+        QVERIFY(line.receiver.stats().waitMs <= 40);
+        // Past the wait before the first: the tone as it was, and nowhere a click.
+        const Heard heard = listen(line.out, 4800);
+        QVERIFY2(std::abs(heard.level - 0.3535) < 0.01, qPrintable(QString::number(heard.level)));
+        QVERIFY2(std::abs(heard.pitch - kTone) < 3, qPrintable(QString::number(heard.pitch)));
+        QVERIFY2(heard.step < 0.035, qPrintable(QString::number(heard.step)));
+    }
+
+    void soundWaitsLongerOnceANetworkStalls() {
+        SoundLine line;
+        // Every two seconds the network holds everything for 90 ms.
+        line.takes = [](int n) { return 1000 + std::max(0, 90 - n % 200 * 10) * int64_t(1000); };
+        line.run(3000000);
+        const uint64_t first = line.receiver.stats().gaps;
+        QVERIFY(first > 0);
+        QVERIFY(line.receiver.stats().waitMs >= 90);
+        line.run(20000000);
+        QCOMPARE(line.receiver.stats().gaps, first);
+        // Once it doesn't any more, the sound is back to being prompt.
+        line.takes = [](int) { return 1000; };
+        line.run(40000000);
+        QCOMPARE(line.receiver.stats().waitMs, 10);
+        QCOMPARE(line.receiver.stats().gaps, first);
+    }
+
+    void nothingGoesWhileNothingPlays() {
+        SoundLine line;
+        line.plays = [](int64_t us) { return us < 1000000 || (us >= 7000000 && us < 8000000); };
+        line.run(1000000);
+        const int playing = line.sent;
+        line.run(6000000);
+        // The end of the sound, a moment of silence, and no more.
+        QCOMPARE(line.sent - playing, 20);
+        QVERIFY(line.receiver.quiet(7000000));
+        line.run(2000000);
+        QCOMPARE(line.sent, 2 * playing + 40);
+        QCOMPARE(line.receiver.stats().gaps, uint64_t(0));
+        // Both sounds are there in whole, and as far apart as they were.
+        std::vector<size_t> loud;
+        for (size_t i = 0; i < line.out.size() / 2; ++i)
+            if (std::abs(line.out[i * 2]) > 0.1f)
+                loud.push_back(i);
+        QVERIFY(!loud.empty());
+        size_t gap = 0, resumed = 0;
+        for (size_t i = 1; i < loud.size(); ++i)
+            if (loud[i] - loud[i - 1] > gap) {
+                gap = loud[i] - loud[i - 1];
+                resumed = loud[i];
+            }
+        QVERIFY2(std::abs(double(gap) - 6 * 48000) < 1000, qPrintable(QString::number(gap)));
+        QVERIFY(std::abs(double(loud.back() - resumed) - 48000) < 1000);
+    }
+
+    void soundKeepsUpWithAnotherClock_data() {
+        QTest::addColumn<double>("second");
+        QTest::newRow("faster") << 1e6 - 300;
+        QTest::newRow("slower") << 1e6 + 300;
+    }
+
+    void soundKeepsUpWithAnotherClock() {
+        QFETCH(double, second);
+        SoundLine line;
+        line.senderSecond = second;
+        line.takes = [](int n) { return 1000 + int64_t(n) * 7919 % 5000; };
+        line.run(60000000);
+        QCOMPARE(line.receiver.stats().gaps, uint64_t(0));
+        line.rates = line.reads = 0;
+        line.run(60000000);
+        QCOMPARE(line.receiver.stats().gaps, uint64_t(0));
+        const double rate = line.rates / line.reads;
+        QVERIFY2(std::abs(rate - 1e6 / second) < 0.0001, qPrintable(QString::number(rate, 'f', 6)));
+        const Heard heard = listen(line.out, line.out.size() / 4);
+        QVERIFY2(heard.step < 0.035, qPrintable(QString::number(heard.step)));
+    }
+
+    void aViewerHearsTheHost() {
+        auto received = std::make_shared<Received>();
+        auto playing = std::make_shared<Playing>();
+        HostServer::Hooks hooks = testHooks(received);
+        hooks.sound = [playing] { return std::make_unique<ToneSource>(playing); };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+
+        QNetworkAccessManager network;
+        Connection::Options options;
+        options.display = "TEST-1";
+        const QUrl url("http://127.0.0.1:" + QString::number(server.port()));
+        const auto recordOn = [](Connection &connection, const std::shared_ptr<Tape> &tape) {
+            connection.setOutput([tape](SoundOutput::Read read, std::string *) {
+                return std::make_unique<TapeOutput>(tape, std::move(read));
+            });
+        };
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        auto tape = std::make_shared<Tape>();
+        recordOn(connection, tape);
+        connection.start(url, options);
+        QTRY_VERIFY_WITH_TIMEOUT(tape->samples.size() > 2 * 2 * 48000, 15000);
+        QCOMPARE(connection.hasSound(), true);
+        QCOMPARE(playing->starts.load(), 1);
+        const Heard heard = listen(tape->samples, 24000);
+        QVERIFY2(std::abs(heard.pitch - kTone) < 5, qPrintable(QString::number(heard.pitch)));
+        QVERIFY2(std::abs(heard.level - 0.35) < 0.03, qPrintable(QString::number(heard.level)));
+
+        // A second window on this computer shows the picture, and the sound
+        // comes once; it takes over as the first one goes.
+        VideoDecoder otherDecoder;
+        Connection other(&network, &otherDecoder);
+        auto otherTape = std::make_shared<Tape>();
+        recordOn(other, otherTape);
+        other.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(other.state(), Connection::State::Streaming, 15000);
+        QTest::qWait(300);
+        QCOMPARE(other.stats().sound.packets, uint64_t(0));
+        QCOMPARE(otherTape->made, 0);
+        connection.stop();
+        QCOMPARE(tape->playing, false);
+        QTRY_VERIFY(otherTape->playing && other.stats().sound.packets > 50);
+        QCOMPARE(playing->starts.load(), 1);
+
+        // Turned off here, the computer has it back, and gives it again.
+        QSignalSpy changed(&other, &Connection::soundChanged);
+        other.setSoundHere(false);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(otherTape->playing, false);
+        QTRY_COMPARE(playing->stops.load(), 1);
+        other.setSoundHere(true);
+        QTRY_COMPARE(playing->starts.load(), 2);
+        QTRY_VERIFY(otherTape->playing);
+        // One that breaks is started anew.
+        playing->fail("the test says so");
+        QTRY_COMPARE(playing->stops.load(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(playing->starts.load(), 3, 8000);
+        other.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
+        QTRY_COMPARE(playing->stops.load(), 3);
+    }
+
+    void soundThatCantPlayHereStaysThere() {
+        auto playing = std::make_shared<Playing>();
+        HostServer::Hooks hooks = testHooks(std::make_shared<Received>());
+        hooks.sound = [playing] { return std::make_unique<ToneSource>(playing); };
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        int tries = 0;
+        connection.setOutput([&tries](SoundOutput::Read, std::string *error) {
+            ++tries;
+            *error = "no speaker";
+            return std::unique_ptr<SoundOutput>();
+        });
+        Connection::Options options;
+        options.display = "TEST-1";
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.soundHere(), false, 20000);
+        QCOMPARE(tries, 5);
+        QTRY_COMPARE(playing->stops.load(), 1);
+    }
+
     void theKeysStayWithTheScreenThatStays() {
         // Two windows of one computer, each with a screen of its own there.
         auto received = std::make_shared<Received>();
@@ -2605,9 +2987,10 @@ private slots:
 
         const auto texts = [](const shortcuts::Shortcuts &all) {
             return QStringList{all[Action::ShortcutsHere].text(), all[Action::FullScreen].text(),
-                               all[Action::Disconnect].text(), all[Action::Numbers].text()};
+                               all[Action::Disconnect].text(), all[Action::Numbers].text(),
+                               all[Action::Sound].text()};
         };
-        const QStringList standard{"Caps+Enter", "Caps+F", "Caps+Q", "Caps+S"};
+        const QStringList standard{"Caps+Enter", "Caps+F", "Caps+Q", "Caps+S", "Caps+M"};
         QTemporaryDir dir;
         const QString file = dir.filePath("shortcuts.conf");
         QCOMPARE(texts(shortcuts::load(file)), standard);
@@ -2616,7 +2999,7 @@ private slots:
         QCOMPARE(texts(shortcuts::load(file)), standard);
         // A key taken from another shortcut is the one's that asked for it.
         QVERIFY(write(file, "# Mine\ndisconnect = Ctrl+Alt+Q\nnumbers=Caps+Enter\nfull-screen=none\n"));
-        QCOMPARE(texts(shortcuts::load(file)), (QStringList{"", "", "Ctrl+Alt+Q", "Caps+Enter"}));
+        QCOMPARE(texts(shortcuts::load(file)), (QStringList{"", "", "Ctrl+Alt+Q", "Caps+Enter", "Caps+M"}));
         QVERIFY(shortcuts::useCaps(shortcuts::load(file)));
     }
 
@@ -2779,7 +3162,7 @@ private slots:
     void shortcutsWithoutCapsLockLeaveItToTheHost() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("shortcuts.conf"),
-                      "shortcuts-here=Ctrl+Alt+Z\nfull-screen=F11\ndisconnect=Ctrl+Alt+Q\nnumbers=none\n"));
+                      "shortcuts-here=Ctrl+Alt+Z\nfull-screen=F11\ndisconnect=Ctrl+Alt+Q\nnumbers=none\nsound=none\n"));
         Backend backend(dir.filePath("hosts.conf"), {});
         RemoteInput input;
         input.setTarget(&backend);

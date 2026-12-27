@@ -1,6 +1,6 @@
 #pragma once
 
-// One WebRTC session with a Tailview host: receive-only video, an ordered
+// One WebRTC session with a Tailview host: receive-only video and sound, an ordered
 // "input" channel, and an unordered "mouse" channel for pointer moves. The
 // video's RTP goes through this viewer's own VideoReceiver.
 
@@ -15,6 +15,7 @@
 #include <mutex>
 #include <thread>
 
+#include "soundreceiver.h"
 #include "transportfeedback.h"
 #include "videoreceiver.h"
 
@@ -46,6 +47,7 @@ public:
 
     struct Stats {
         VideoReceiver::Stats video;
+        SoundReceiver::Stats sound;
         int roundTripMs = -1;
     };
 
@@ -66,6 +68,9 @@ public:
 
     Negotiated negotiated() const;
     Stats stats() const;
+    // The host's sound as it comes, once the host answered; it may outlive
+    // the session.
+    std::shared_ptr<SoundReceiver> sound() const;
     // The addresses the connection goes between, once it is connected.
     QString path() const;
 
@@ -76,6 +81,8 @@ signals:
     void stateChanged(RtcSession::State state);
     void inputOpened();
     void hostMessage(const QByteArray &data, bool text);
+    // The host has something to hear, the first in a while.
+    void soundCame();
     // A line for the log.
     void note(const QString &line);
 
@@ -91,6 +98,7 @@ private:
 
     std::shared_ptr<rtc::PeerConnection> m_pc;
     std::shared_ptr<rtc::Track> m_video;
+    std::shared_ptr<rtc::Track> m_soundTrack;
     std::shared_ptr<rtc::DataChannel> m_input;
     std::shared_ptr<rtc::DataChannel> m_mouse;
 
@@ -98,6 +106,7 @@ private:
     mutable std::mutex m_mutex;
     Negotiated m_negotiated;
     std::unique_ptr<VideoReceiver> m_receiver;
+    std::shared_ptr<SoundReceiver> m_sound;
     TransportFeedback m_feedback;
     uint32_t m_localSsrc = 0;
     int m_roundTripMs = -1;

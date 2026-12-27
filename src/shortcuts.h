@@ -19,6 +19,8 @@ enum class Action {
     FullScreen,
     Disconnect,
     Numbers,
+    // Has the sound play here, or on the host.
+    Sound,
 };
 
 struct Shortcut {
@@ -45,6 +47,7 @@ using Shortcuts = QHash<Action, Shortcut>;
 //   full-screen=Caps+F
 //   disconnect=Caps+Q
 //   numbers=Caps+S
+//   sound=Caps+M
 // Those are also what a shortcut without a line, or without a file, is. A
 // line that can't be used goes in the log, and is as if it weren't there.
 Shortcuts load(const QString &file = {});

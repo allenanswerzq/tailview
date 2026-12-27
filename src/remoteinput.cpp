@@ -80,7 +80,8 @@ QVariantMap RemoteInput::shortcutTexts() const {
     return {{"shortcutsHere", m_shortcuts.value(Action::ShortcutsHere).text()},
             {"fullScreen", m_shortcuts.value(Action::FullScreen).text()},
             {"disconnect", m_shortcuts.value(Action::Disconnect).text()},
-            {"numbers", m_shortcuts.value(Action::Numbers).text()}};
+            {"numbers", m_shortcuts.value(Action::Numbers).text()},
+            {"sound", m_shortcuts.value(Action::Sound).text()}};
 }
 
 void RemoteInput::loadShortcuts() {
@@ -350,6 +351,7 @@ bool RemoteInput::shortcut(const QKeyEvent *event) {
         break;
     case shortcuts::Action::FullScreen: emit fullScreenRequested(); break;
     case shortcuts::Action::Numbers: emit statsRequested(); break;
+    case shortcuts::Action::Sound: emit soundRequested(); break;
     }
     return true;
 }

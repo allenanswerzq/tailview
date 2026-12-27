@@ -17,9 +17,11 @@
 #include <QRectF>
 #include <QStringList>
 #include <QTcpServer>
+#include <QTimer>
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "hostparts.h"
@@ -27,7 +29,6 @@
 
 class HostSession;
 class QTcpSocket;
-class QTimer;
 
 class TailnetGuard : public QObject {
     Q_OBJECT
@@ -89,6 +90,8 @@ public:
         QMap<QString, QSize> limits;
         std::function<std::unique_ptr<VideoSource>(const StreamRequest &request)> source;
         std::function<std::unique_ptr<InputSink>(const QString &display)> input;
+        // What the computer plays, where it has any sound to send.
+        std::function<std::unique_ptr<SoundSource>()> sound;
         // A screen of a viewer's own, where the desktop can make one: done
         // gets its display once it is there, or why not. Each done runs on
         // this thread, later or at once.
@@ -161,6 +164,10 @@ private:
     void respond(QTcpSocket *socket, int code, const QJsonObject &body);
     void respondError(QTcpSocket *socket, int code, const QString &message);
     void removeSession(HostSession *session);
+    // Has the computer's sound go to whoever wants it, each computer once,
+    // however many windows it has open, and back to its speakers after them.
+    void updateSound();
+    void soundFailed(const QString &why);
 
     Options m_options;
     Hooks m_hooks;
@@ -190,4 +197,15 @@ private:
         QTimer *limit = nullptr;
     };
     QHash<QString, Parked> m_parked;
+    // Who the sound goes to, for its own thread.
+    struct Listeners {
+        std::mutex mutex;
+        std::vector<std::function<void(const std::vector<uint8_t> &payload, uint32_t timestamp)>> all;
+    };
+    std::shared_ptr<Listeners> m_listeners = std::make_shared<Listeners>();
+    std::unique_ptr<SoundSource> m_sound;
+    // A viewer that starts over is back in a moment, and the speakers here
+    // stay quiet that long; and a sound that failed is tried again later.
+    QTimer m_soundRest;
+    QTimer m_soundAgain;
 };

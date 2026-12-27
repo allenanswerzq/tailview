@@ -113,6 +113,7 @@ void Backend::follow(Session *session) {
         emit cursorChanged();
     });
     connect(session, &Session::linkChanged, this, &Backend::linkChanged);
+    connect(session, &Session::soundChanged, this, &Backend::soundChanged);
 }
 
 Backend::~Backend() {
@@ -138,6 +139,17 @@ QString Backend::link() const {
 
 int Backend::linkSeconds() const {
     return m_connection->stalledSeconds();
+}
+
+QString Backend::sound() const {
+    return !m_connection->hasSound() ? QString()
+        : m_connection->soundHere()  ? QStringLiteral("here")
+                                     : QStringLiteral("there");
+}
+
+void Backend::moveSound() {
+    if (m_connection->hasSound())
+        m_connection->setSoundHere(!m_connection->soundHere());
 }
 
 void Backend::note(const QString &line) {
@@ -492,6 +504,9 @@ void Backend::updateStats() {
     const LinkWatch &watch = m_connection->watch();
     stats["pingMs"] = watch.roundTripMs();
     stats["bestPingMs"] = watch.bestRoundTripMs();
+    stats["sound"] = session.sound.packets > 0;
+    stats["soundGaps"] = qint64(session.sound.gaps);
+    stats["soundWaitMs"] = session.sound.waitMs;
     stats["fps"] = 0;
     stats["mbps"] = 0.0;
     // A new session starts its counts over.
@@ -511,6 +526,7 @@ void Backend::updateStats() {
     if (m_lastSummaryMs < 0 || session.video.packets < m_summaryVideo.packets || decoded.decoded < m_summaryDecoded) {
         m_lastSummaryMs = now;
         m_summaryVideo = session.video;
+        m_summarySound = session.sound;
         m_summaryDecoded = decoded.decoded;
         m_summaryDropped = decoded.dropped;
         m_summaryFailed = decoded.failed;
@@ -520,6 +536,12 @@ void Backend::updateStats() {
         return;
     const double seconds = (now - m_lastSummaryMs) / 1000.0;
     const VideoReceiver::Stats &was = m_summaryVideo;
+    QString sound;
+    if (const uint64_t packets = session.sound.packets - m_summarySound.packets; packets > 0)
+        sound = QStringLiteral("; %1 packets of sound, %2 missed, waiting %3 ms for the late ones")
+                    .arg(packets)
+                    .arg(session.sound.gaps - m_summarySound.gaps)
+                    .arg(session.sound.waitMs);
     m_connection->say(
         QStringLiteral("%1 fps, %2 Mbit/s, %3 × %4 %5 decoded on the %6 in %7 ms (%8 dropped, %19 failed); packets %9 "
                        "come, %10 asked for again, %11 recovered, %12 lost, making %20 pictures (%21 keyframes); "
@@ -544,9 +566,11 @@ void Backend::updateStats() {
             .arg(watch.jitterMs())
             .arg(decoded.failed - m_summaryFailed)
             .arg(session.video.frames - was.frames)
-            .arg(session.video.keyframes - was.keyframes));
+            .arg(session.video.keyframes - was.keyframes)
+        + sound);
     m_lastSummaryMs = now;
     m_summaryVideo = session.video;
+    m_summarySound = session.sound;
     m_summaryDecoded = decoded.decoded;
     m_summaryDropped = decoded.dropped;
     m_summaryFailed = decoded.failed;

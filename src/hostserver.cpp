@@ -1,5 +1,6 @@
 #include "hostserver.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -8,6 +9,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTcpSocket>
@@ -29,6 +31,10 @@ constexpr int kTailscaleLimitMs = 5000;
 // a device just signed in waits a minute at most.
 constexpr qint64 kAllowedForMs = 10 * 60 * 1000;
 constexpr qint64 kRefusedForMs = 60 * 1000;
+// The sound stays with the viewers this long after the last one, who may be
+// starting over, and is tried again this long after it failed.
+constexpr int kSoundRestMs = 3000;
+constexpr int kSoundAgainMs = 5000;
 
 const char *reason(int code) {
     switch (code) {
@@ -161,9 +167,18 @@ HostServer::HostServer(const Options &options, Hooks hooks, QObject *parent)
         m_options.tailscale = TailnetGuard::findTailscale();
     m_guard = new TailnetGuard(m_options.tailscale, m_options.allowLocal, this);
     connect(&m_server, &QTcpServer::newConnection, this, &HostServer::incoming);
+    m_soundRest.setSingleShot(true);
+    m_soundAgain.setSingleShot(true);
+    connect(&m_soundRest, &QTimer::timeout, this, [this] {
+        m_sound.reset();
+        emit note(QStringLiteral("The sound plays here again"));
+    });
+    connect(&m_soundAgain, &QTimer::timeout, this, &HostServer::updateSound);
 }
 
 HostServer::~HostServer() {
+    // Before the sessions it sends to.
+    m_sound.reset();
     // Each session ends as it goes, and nothing here should hear of it; the
     // screens made for them go too.
     const QList<HostSession *> sessions = m_sessions;
@@ -443,6 +458,9 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
     auto *session = new HostSession(id, clientId, request, std::move(source), std::move(input), this);
     session->setScreen(screen);
     session->setDesktopState(m_hooks.desktopState);
+    session->setPeer(peer);
+    session->offerSound(bool(m_hooks.sound), offer.value("sound").toBool(true));
+    connect(session, &HostSession::soundChanged, this, &HostServer::updateSound);
     m_sessions.append(session);
     connect(session, &HostSession::ended, this, [this, session, peer](const QString &why) {
         emit note(QStringLiteral("[%1] %2 stopped watching %3: %4")
@@ -483,7 +501,7 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
 
     QPointer<QTcpSocket> guard(socket);
     const QHostAddress local = TailnetGuard::plain(socket->localAddress());
-    QJsonObject reply{{"sessionID", id}, {"codec", codec}};
+    QJsonObject reply{{"sessionID", id}, {"codec", codec}, {"sound", bool(m_hooks.sound)}};
     if (!screen.isEmpty())
         reply["screen"] = spec.toJson();
     session->answer(offer.value("sdp").toString(), local,
@@ -592,8 +610,66 @@ void HostServer::removeSession(HostSession *session) {
         m_typed = nullptr;
     session->disconnect(this);
     session->deleteLater();
+    updateSound();
     heap::giveBackSoon(this);
     emit sessionsChanged(sessionCount());
+}
+
+void HostServer::updateSound() {
+    if (!m_hooks.sound)
+        return;
+    std::vector<HostSession::SendSound> all;
+    QSet<QString> computers;
+    for (const HostSession *session : std::as_const(m_sessions)) {
+        if (!session->hearsSound() || computers.contains(session->peer()))
+            continue;
+        computers.insert(session->peer());
+        all.push_back(session->soundSender());
+    }
+    const bool wanted = !all.empty();
+    {
+        const std::lock_guard lock(m_listeners->mutex);
+        m_listeners->all = std::move(all);
+    }
+    if (!wanted) {
+        m_soundAgain.stop();
+        if (m_sound && !m_soundRest.isActive())
+            m_soundRest.start(kSoundRestMs);
+        return;
+    }
+    m_soundRest.stop();
+    if (m_sound || m_soundAgain.isActive())
+        return;
+    m_sound = m_hooks.sound();
+    if (!m_sound)
+        return;
+    SoundSource::Sink sink;
+    sink.packet = [listeners = m_listeners](const std::vector<uint8_t> &payload, uint32_t timestamp) {
+        const std::lock_guard lock(listeners->mutex);
+        for (const auto &send : listeners->all)
+            send(payload, timestamp);
+    };
+    // Said more than once, or late, it is about one that is gone already.
+    const SoundSource *source = m_sound.get();
+    sink.failed = [guard = QPointer<HostServer>(this), source](const QString &why) {
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [guard, source, why] {
+                if (guard && guard->m_sound.get() == source)
+                    guard->soundFailed(why);
+            },
+            Qt::QueuedConnection);
+    };
+    QString error;
+    if (!m_sound->start(std::move(sink), &error))
+        return soundFailed(error);
+    emit note(QStringLiteral("The sound goes to the viewer now"));
+}
+
+void HostServer::soundFailed(const QString &why) {
+    emit note(QStringLiteral("The sound can't go to a viewer: %1").arg(why));
+    m_sound.reset();
+    m_soundAgain.start(kSoundAgainMs);
 }
 
 QStringList HostServer::watched() const {

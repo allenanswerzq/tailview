@@ -45,7 +45,7 @@ class RemoteInput : public QQuickItem {
     // key or button the host has down goes.
     Q_PROPERTY(bool stalled READ stalled WRITE setStalled NOTIFY stalledChanged)
     // What presses each shortcut, as people read it, or empty when none does:
-    // shortcutsHere, fullScreen, disconnect and numbers.
+    // shortcutsHere, fullScreen, disconnect, numbers and sound.
     Q_PROPERTY(QVariantMap shortcuts READ shortcutTexts NOTIFY shortcutsChanged)
 
 public:
@@ -96,6 +96,7 @@ signals:
     void disconnectRequested();
     void fullScreenRequested();
     void statsRequested();
+    void soundRequested();
     // The shortcut that gives the desktop its shortcuts back did, or took them.
     void captureToggled();
     // Every message for the host, as it goes; hover moves may be dropped.

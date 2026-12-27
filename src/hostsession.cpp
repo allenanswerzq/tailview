@@ -14,6 +14,7 @@
 #include "log.h"
 #include "rtcsettings.h"
 #include "rtcwords.h"
+#include "sound.h"
 
 namespace {
 
@@ -91,6 +92,22 @@ void postIfAlive(const std::shared_ptr<std::atomic<bool>> &alive, std::function<
                 call();
         },
         Qt::QueuedConnection);
+}
+
+// Where the offer takes sound as SoundEncoder makes it, or empty.
+std::string findSound(const rtc::Description &offer) {
+    const auto is = [](const rtc::Description::Media &media, int type, const QString &format) {
+        const auto *map = media.hasPayloadType(type) ? media.rtpMap(type) : nullptr;
+        return map && QString::fromStdString(map->format).compare(format, Qt::CaseInsensitive) == 0;
+    };
+    for (int i = 0; i < offer.mediaCount(); ++i) {
+        const auto entry = offer.media(i);
+        const auto *media = std::get_if<const rtc::Description::Media *>(&entry);
+        if (media && (*media)->type() == "audio" && is(**media, sound::kRedundantType, QStringLiteral("red"))
+            && is(**media, sound::kOpusType, QStringLiteral("opus")))
+            return (*media)->mid();
+    }
+    return {};
 }
 
 } // namespace
@@ -235,6 +252,19 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
         }));
         m_video->onOpen([later, self] { later([self] { self->videoOpened(); }); });
 
+        if (const std::string mid = findSound(description); m_hasSound && !mid.empty()) {
+            const uint32_t soundSsrc = ssrc + 1;
+            rtc::Description::Audio sound(mid, rtc::Description::Direction::SendOnly);
+            sound.addAudioCodec(sound::kRedundantType, "red",
+                                std::to_string(sound::kOpusType) + "/" + std::to_string(sound::kOpusType));
+            sound.addOpusCodec(sound::kOpusType);
+            sound.addSSRC(soundSsrc, "tailview", "tailview", "sound");
+            m_sound = m_pc->addTrack(sound);
+            m_sound->setMediaHandler(std::make_shared<rtc::OpusRtpPacketizer>(std::make_shared<rtc::RtpPacketizationConfig>(
+                soundSsrc, "tailview", uint8_t(sound::kRedundantType), uint32_t(sound::kRate))));
+            m_sound->onOpen([later, self] { later([self] { emit self->soundChanged(); }); });
+        }
+
         m_answered = std::move(done);
         m_pc->setLocalDescription(rtc::Description::Type::Answer);
         m_gatherLimit.start(kGatherLimitMs);
@@ -360,6 +390,13 @@ void HostSession::textArrived(const QString &text) {
             emit keysWanted();
         return;
     }
+    if (type == QLatin1String("sound")) {
+        m_soundWanted = message.value("on").toBool();
+        say(m_soundWanted ? QStringLiteral("The viewer wants the sound") : QStringLiteral("The viewer wants no sound"));
+        if (!m_ended)
+            emit soundChanged();
+        return;
+    }
     if (type == QLatin1String("screen") && !m_screen.isEmpty() && !m_ended) {
         const ScreenSpec spec = ScreenSpec::fromJson(message);
         say(QStringLiteral("The viewer wants its screen %1 × %2 at scale %3")
@@ -477,6 +514,23 @@ void HostSession::videoOpened() {
         sourceFailed(error);
 }
 
+bool HostSession::hearsSound() const {
+    return !m_ended && m_soundWanted && m_sound && m_sound->isOpen();
+}
+
+HostSession::SendSound HostSession::soundSender() const {
+    return [track = m_sound, sent = m_sent](const std::vector<uint8_t> &payload, uint32_t timestamp) {
+        try {
+            if (!track->isOpen())
+                return;
+            track->sendFrame(reinterpret_cast<const rtc::byte *>(payload.data()), payload.size(),
+                             rtc::FrameInfo(timestamp));
+            ++sent->sound;
+        } catch (const std::exception &) {
+        }
+    };
+}
+
 void HostSession::sourceFailed(const QString &why) {
     say(QStringLiteral("The screen's pictures stopped: %1").arg(why));
     // A screen that went away: the viewer picks another one and asks again.
@@ -584,6 +638,10 @@ void HostSession::summarize() {
                                  ? QStringLiteral("%1 ms later than the quickest at most, ").arg(input.worstLateMs)
                                  : QString())
                         .arg(input.writeFailures);
+    }
+    if (const uint64_t sound = m_sent->sound; sound > m_summarySound) {
+        line += QStringLiteral("; %1 packets of sound").arg(sound - m_summarySound);
+        m_summarySound = sound;
     }
     if (m_pointerTold > 0)
         line += QStringLiteral("; the desktop moved the pointer %1 times").arg(m_pointerTold);

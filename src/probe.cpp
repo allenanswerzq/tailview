@@ -3,6 +3,7 @@
 #include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -11,13 +12,17 @@
 #include <QNetworkAccessManager>
 #include <QTimer>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
+#include <vector>
 
 #include "connection.h"
 #include "hostapi.h"
 #include "log.h"
 #include "protocol.h"
+#include "sound.h"
 #include "videodecoder.h"
 
 namespace {
@@ -75,6 +80,72 @@ QList<QByteArray> keysFor(const QString &text) {
     return messages;
 }
 
+// Takes the sound as a speaker would, into a WAV file.
+class SoundFile : public SoundOutput {
+public:
+    SoundFile(const QString &path, Read read) : m_file(path), m_read(std::move(read)) {
+        if (m_file.open(QIODevice::WriteOnly))
+            writeHeader();
+        m_timer.setTimerType(Qt::PreciseTimer);
+        m_timer.setInterval(sound::kFrameUs / 1000);
+        QObject::connect(&m_timer, &QTimer::timeout, &m_timer, [this] { take(); });
+        setPlaying(true);
+    }
+    ~SoundFile() override { writeHeader(); }
+
+    void setPlaying(bool playing) override {
+        if (!playing) {
+            m_timer.stop();
+        } else if (!m_timer.isActive()) {
+            m_clock.start();
+            m_last = 0;
+            m_taken = 0;
+            m_timer.start();
+        }
+    }
+    bool lost() const override { return false; }
+
+private:
+    void take() {
+        // As fast as it is asked to, like a speaker whose clock can be told.
+        const qint64 now = m_clock.nsecsElapsed();
+        m_taken += double(now - m_last) * sound::kRate / 1e9 * m_rate;
+        m_last = now;
+        const size_t frames = size_t(m_taken);
+        m_taken -= double(frames);
+        std::vector<float> samples(frames * sound::kChannels);
+        m_rate = m_read(samples.data(), frames);
+        std::vector<int16_t> out(samples.size());
+        std::transform(samples.begin(), samples.end(), out.begin(), [](float sample) {
+            return int16_t(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32767));
+        });
+        m_file.write(reinterpret_cast<const char *>(out.data()), qint64(out.size() * sizeof(int16_t)));
+    }
+
+    void writeHeader() {
+        const auto number = [](uint32_t value, int bytes) {
+            QByteArray out;
+            for (int i = 0; i < bytes; ++i)
+                out += char(value >> (8 * i));
+            return out;
+        };
+        constexpr uint32_t frame = sound::kChannels * sizeof(int16_t);
+        const uint32_t size = uint32_t(std::max<qint64>(0, m_file.size() - 44));
+        m_file.seek(0);
+        m_file.write("RIFF" + number(36 + size, 4) + "WAVEfmt " + number(16, 4) + number(1, 2)
+                     + number(sound::kChannels, 2) + number(sound::kRate, 4) + number(sound::kRate * frame, 4)
+                     + number(frame, 2) + number(16, 2) + "data" + number(size, 4));
+    }
+
+    QFile m_file;
+    Read m_read;
+    QTimer m_timer;
+    QElapsedTimer m_clock;
+    qint64 m_last = 0;
+    double m_taken = 0;
+    double m_rate = 1;
+};
+
 } // namespace
 
 int runProbe(const QStringList &arguments) {
@@ -98,7 +169,8 @@ int runProbe(const QStringList &arguments) {
     const QCommandLineOption wakeOption(
         "wake", "Every this many seconds, nudges the host's pointer, as a person would to wake its screen.",
         "seconds");
-    parser.addOptions({displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption,
+    const QCommandLineOption soundOption("sound", "Takes the host's sound too, into this WAV file.", "file");
+    parser.addOptions({soundOption, displayOption, secondsOption, codecOption, pngOption, maxOption, typeOption, pointOption,
                        screenOption, scaleOption, rateOption, resizeOption, wakeOption});
     parser.addHelpOption();
     parser.process(arguments);
@@ -107,7 +179,7 @@ int runProbe(const QStringList &arguments) {
     const QUrl host = QUrl::fromUserInput(positional.value(1));
     if (positional.size() != 2 || !host.isValid() || host.host().isEmpty()) {
         printLine("usage: tailview probe <url> [--display ID | --screen WxH [--scale S] [--rate HZ] [--resize WxH]] "
-                  "[--seconds N] [--codec auto|h264|h265] [--png FILE] [--type TEXT] [--point X,Y]",
+                  "[--seconds N] [--codec auto|h264|h265] [--png FILE] [--type TEXT] [--point X,Y] [--sound FILE]",
                   stderr);
         return 2;
     }
@@ -176,6 +248,11 @@ int runProbe(const QStringList &arguments) {
     // What the viewer's log says, on stderr and in probe.log beside it.
     Log::open("probe");
     Connection connection(&network, &decoder);
+    // Without a file the sound stays where it is.
+    connection.setSoundHere(parser.isSet(soundOption));
+    connection.setOutput([&](SoundOutput::Read read, std::string *) {
+        return std::make_unique<SoundFile>(parser.value(soundOption), std::move(read));
+    });
     QElapsedTimer clock;
     clock.start();
     QTimer giveUp;
@@ -228,6 +305,12 @@ int runProbe(const QStringList &arguments) {
         result["lost"] = qint64(session.video.lost);
         result["keyframeRequests"] = qint64(session.video.keyframeRequests);
         result["rttMs"] = session.roundTripMs;
+        if (parser.isSet(soundOption)) {
+            result["hostHasSound"] = connection.hasSound();
+            result["soundPackets"] = qint64(session.sound.packets);
+            result["soundGaps"] = qint64(session.sound.gaps);
+            result["soundWaitMs"] = session.sound.waitMs;
+        }
         const LinkWatch &watch = connection.watch();
         if (watch.active()) {
             result["beats"] = watch.lastBeat().seq;

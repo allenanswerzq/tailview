@@ -13,6 +13,7 @@
 
 #include "rtcsettings.h"
 #include "rtcwords.h"
+#include "sound.h"
 
 namespace {
 
@@ -169,6 +170,13 @@ QString RtcSession::createOffer(CodecChoice codec, QString *error) {
         video.addExtMap(rtc::Description::Entry::ExtMap(3, kTransportCcUri));
         m_video = m_pc->addTrack(video);
 
+        // A host from before there was sound takes this, and sends nothing.
+        rtc::Description::Audio sound("sound", rtc::Description::Direction::RecvOnly);
+        sound.addAudioCodec(sound::kRedundantType, "red",
+                            std::to_string(sound::kOpusType) + "/" + std::to_string(sound::kOpusType));
+        sound.addOpusCodec(sound::kOpusType);
+        m_soundTrack = m_pc->addTrack(sound);
+
         m_pc->setLocalDescription(rtc::Description::Type::Offer);
         const auto local = m_pc->localDescription();
         if (!local) {
@@ -207,6 +215,11 @@ bool RtcSession::acceptAnswer(const QString &sdp, QString *error) {
         m_receiver->sendRtcp = [this](std::vector<uint8_t> &&packet) { sendRtcp(std::move(packet)); };
     }
     try {
+        auto sound = std::make_shared<SoundReceiver>();
+        {
+            std::lock_guard lock(m_mutex);
+            m_sound = std::move(sound);
+        }
         m_pc->setRemoteDescription(rtc::Description(sdp.toStdString(), "answer"));
     } catch (const std::exception &e) {
         if (error)
@@ -238,6 +251,9 @@ void RtcSession::incoming(rtc::message_vector &messages) {
         if (m_receiver && (packet->payloadType == m_negotiated.videoPayloadType
                            || packet->payloadType == m_negotiated.rtxPayloadType)) {
             m_receiver->receive(*packet, now);
+        } else if (m_sound && packet->payloadType == sound::kRedundantType) {
+            if (m_sound->receive(*packet, now))
+                post([this] { emit soundCame(); });
         }
     }
     // Everything was handled here; the tracks have nothing left to do.
@@ -310,6 +326,7 @@ void RtcSession::close() {
     m_input.reset();
     m_mouse.reset();
     m_video.reset();
+    m_soundTrack.reset();
     m_pc.reset();
 }
 
@@ -358,8 +375,15 @@ RtcSession::Stats RtcSession::stats() const {
     Stats stats;
     if (m_receiver)
         stats.video = m_receiver->stats();
+    if (m_sound)
+        stats.sound = m_sound->stats();
     stats.roundTripMs = m_roundTripMs;
     return stats;
+}
+
+std::shared_ptr<SoundReceiver> RtcSession::sound() const {
+    std::lock_guard lock(m_mutex);
+    return m_sound;
 }
 
 QString RtcSession::path() const {

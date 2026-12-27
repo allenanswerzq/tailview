@@ -8,7 +8,9 @@
 #include <QSize>
 #include <QString>
 
+#include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "protocol.h"
 #include "videoreceiver.h"
@@ -45,6 +47,22 @@ public:
     virtual bool start(Sink sink, QString *error) = 0;
     // From any thread.
     virtual void requestKeyframe() = 0;
+    // Waits for the source's thread to end; no sink call comes after it.
+    virtual void stop() = 0;
+};
+
+// What the computer plays, for the viewers. While it is there the desktop's
+// sound goes to them, and not to the computer's own speakers.
+class SoundSource {
+public:
+    struct Sink {
+        // Both run on the source's own thread. A packet is as SoundEncoder
+        // makes it.
+        std::function<void(const std::vector<uint8_t> &payload, uint32_t timestamp)> packet;
+        std::function<void(const QString &why)> failed;
+    };
+    virtual ~SoundSource() = default;
+    virtual bool start(Sink sink, QString *error) = 0;
     // Waits for the source's thread to end; no sink call comes after it.
     virtual void stop() = 0;
 };

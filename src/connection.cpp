@@ -6,6 +6,8 @@
 #include <QNetworkAccessManager>
 #include <QRandomGenerator>
 
+#include <chrono>
+
 #include "hostapi.h"
 #include "log.h"
 #include "videodecoder.h"
@@ -15,6 +17,21 @@ namespace {
 // Pictures the host sent before this end could use them: asked for anew after
 // this long, and as often.
 constexpr int kAwaitPictureMs = 1000;
+// How often it is checked that there is still something to hear.
+constexpr int kSoundWatchMs = 1000;
+// Tried this often, it can't be played here, and plays there again.
+constexpr int kSoundTries = 5;
+
+// The clock the packets came by.
+int64_t steadyUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+QString soundWanted(bool here) {
+    return QString::fromUtf8(
+        QJsonDocument(QJsonObject{{"type", "sound"}, {"on", here}}).toJson(QJsonDocument::Compact));
+}
 
 } // namespace
 
@@ -27,6 +44,9 @@ Connection::Connection(QNetworkAccessManager *network, VideoDecoder *decoder, QO
 
     m_dropped.setSingleShot(true);
     connect(&m_dropped, &QTimer::timeout, this, [this] { retry(tr("The connection dropped.")); });
+    m_soundWatch.setInterval(kSoundWatchMs);
+    connect(&m_soundWatch, &QTimer::timeout, this, &Connection::watchSound);
+    m_makeOutput = [](SoundOutput::Read read, std::string *error) { return SoundPlayer::make(std::move(read), error); };
 }
 
 Connection::~Connection() {
@@ -44,6 +64,8 @@ void Connection::requestKeyframe() {
 
 void Connection::retire(bool tellHost) {
     m_dropped.stop();
+    m_soundWatch.stop();
+    m_output.reset();
     // Starting over, the host isn't told: the next offer takes the session's
     // place, and the screen made for it with its windows. The id stays, for
     // the goodbye should no session come of it.
@@ -76,6 +98,7 @@ void Connection::open() {
     };
     connect(rtc, &RtcSession::hostMessage, this, &Connection::hostMessage);
     connect(rtc, &RtcSession::note, this, &Connection::say);
+    connect(rtc, &RtcSession::soundCame, this, &Connection::playSound);
     connect(rtc, &RtcSession::stateChanged, this, [this](RtcSession::State state) {
         say(QStringLiteral("Connection %1").arg(QString::fromLatin1(QMetaEnum::fromType<RtcSession::State>().valueToKey(int(state))).toLower()));
         switch (state) {
@@ -109,6 +132,7 @@ void Connection::open() {
         {"sdp", offer},
         {"fps", m_options.fps},
         {"clientId", m_clientId},
+        {"sound", m_soundHere},
     };
     if (m_options.screen.isValid()) {
         body["screen"] = m_options.screen.toJson();
@@ -142,6 +166,8 @@ void Connection::open() {
                              return;
                          }
                          m_sessionId = reply.body.value("sessionID").toString();
+                         m_hasSound = reply.body.value("sound").toBool();
+                         emit soundChanged();
                          say(QStringLiteral("The host answered in %1 ms with %2")
                                  .arg(now() - asked)
                                  .arg(reply.body.value("codec").toString()));
@@ -239,6 +265,53 @@ void Connection::sendKeysHere() {
         m_rtc->sendText(QStringLiteral("{\"type\":\"keys\"}"));
 }
 
+void Connection::setSoundHere(bool here) {
+    if (here == m_soundHere)
+        return;
+    m_soundHere = here;
+    say(here ? QStringLiteral("The sound is wanted here") : QStringLiteral("The sound isn't wanted here"));
+    if (m_rtc)
+        m_rtc->sendText(soundWanted(here));
+    if (!here && m_output)
+        m_output->setPlaying(false);
+    else if (here && m_rtc && m_rtc->sound() && !m_rtc->sound()->quiet(steadyUs()))
+        playSound();
+    emit soundChanged();
+}
+
+void Connection::playSound() {
+    if (!m_rtc || !m_soundHere)
+        return;
+    m_soundWatch.start();
+    if (m_output && !m_output->lost()) {
+        m_output->setPlaying(true);
+        m_soundFailures = 0;
+        return;
+    }
+    m_output.reset();
+    std::string error;
+    m_output = m_makeOutput(
+        [sound = m_rtc->sound()](float *samples, size_t frames) { return sound->read(samples, frames, steadyUs()); },
+        &error);
+    say(m_output ? QStringLiteral("Playing the sound")
+                 : QStringLiteral("Can't play the sound here: %1").arg(QString::fromStdString(error)));
+    if (!m_output && ++m_soundFailures >= kSoundTries) {
+        m_soundFailures = 0;
+        setSoundHere(false);
+    }
+}
+
+void Connection::watchSound() {
+    const auto sound = m_rtc ? m_rtc->sound() : nullptr;
+    if (!sound || !m_soundHere || sound->quiet(steadyUs())) {
+        m_soundWatch.stop();
+        if (m_output)
+            m_output->setPlaying(false);
+    } else if (!m_output || m_output->lost()) {
+        playSound();
+    }
+}
+
 bool Connection::sendHover(const QByteArray &message) {
     return m_rtc && m_rtc->sendHover(message);
 }
@@ -251,7 +324,7 @@ Session::Stats Connection::stats() const {
     if (!m_rtc)
         return {};
     const RtcSession::Stats stats = m_rtc->stats();
-    return {stats.video, stats.roundTripMs};
+    return {stats.video, stats.sound, stats.roundTripMs};
 }
 
 void Connection::ping() {

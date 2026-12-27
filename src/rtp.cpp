@@ -148,6 +148,46 @@ std::vector<uint8_t> receiverReport(uint32_t sender, const ReportBlock &block) {
     return out;
 }
 
+std::vector<uint8_t> redundant(uint8_t payloadType, const std::vector<uint8_t> &data,
+                               const std::vector<uint8_t> &before, uint32_t ago) {
+    std::vector<uint8_t> out;
+    out.reserve(5 + before.size() + data.size());
+    // 14 bits for how long ago, and 10 for the size.
+    const bool fits = !before.empty() && before.size() < 1024 && ago < 16384;
+    if (fits) {
+        out.push_back(0x80 | payloadType);
+        const uint32_t header = ago << 10 | uint32_t(before.size());
+        out.push_back(uint8_t(header >> 16));
+        appendU16(out, uint16_t(header));
+    }
+    out.push_back(payloadType);
+    if (fits)
+        out.insert(out.end(), before.begin(), before.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
+
+std::vector<Block> blocks(const Packet &packet) {
+    std::vector<Block> found;
+    size_t offset = 0, carried = 0;
+    while (offset + 4 <= packet.payloadSize && packet.payload[offset] & 0x80) {
+        const uint8_t *header = packet.payload + offset;
+        const uint32_t rest = uint32_t(header[1]) << 16 | readU16(header + 2);
+        found.push_back({uint8_t(header[0] & 0x7f), rest >> 10, nullptr, rest & 0x3ff});
+        carried += found.back().size;
+        offset += 4;
+    }
+    if (offset >= packet.payloadSize || packet.payload[offset] & 0x80 || offset + 1 + carried > packet.payloadSize)
+        return {};
+    found.push_back({packet.payload[offset], 0, nullptr, packet.payloadSize - offset - 1 - carried});
+    ++offset;
+    for (Block &block : found) {
+        block.data = packet.payload + offset;
+        offset += block.size;
+    }
+    return found;
+}
+
 int64_t SequenceUnwrapper::unwrap(uint16_t sequence) {
     if (!m_started) {
         m_started = true;

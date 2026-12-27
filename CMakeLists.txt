@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.16 LANGUAGES C CXX)
+project(tailview VERSION 0.1.17 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +26,9 @@ pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl libdrm)
 # through the desktop's own keymap (xkbcommon), and pictures converted for the
 # GPU's encoder (libva).
 pkg_check_modules(HOSTLIBS REQUIRED IMPORTED_TARGET gbm libdrm xkbcommon libva)
+
+# The sound: Opus over the network, and PipeWire at both ends of it.
+pkg_check_modules(SOUND REQUIRED IMPORTED_TARGET opus libpipewire-0.3)
 
 # Wayland protocols. The viewer asks Hyprland to pass Super chords on to the
 # remote desktop (keyboard-shortcuts-inhibit), to move the pointer where that
@@ -103,7 +106,7 @@ add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources} ${shade
 target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
 target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
-  PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS LibDataChannel::LibDataChannelStatic
+  PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS PkgConfig::SOUND LibDataChannel::LibDataChannelStatic
   Vulkan::Headers ${CMAKE_DL_LIBS})
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 target_compile_definitions(tailview_core PUBLIC

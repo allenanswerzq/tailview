@@ -29,6 +29,7 @@ const QList<Known> &known() {
         {Action::FullScreen, "full-screen", {true, {}, Qt::Key_F}},
         {Action::Disconnect, "disconnect", {true, {}, Qt::Key_Q}},
         {Action::Numbers, "numbers", {true, {}, Qt::Key_S}},
+        {Action::Sound, "sound", {true, {}, Qt::Key_M}},
     };
     return all;
 }

@@ -69,6 +69,7 @@ While watching, every key goes to the remote computer except these, pressed with
 | Caps + Return | Give this computer its shortcuts back, or send them again |
 | Caps + F | Full screen |
 | Caps + Q | Disconnect |
+| Caps + M | Leave the sound to the computer you watch, or play it here again |
 | Caps + S | Show or hide the numbers: codec, size, frame rate, bitrate, round trip, how long keys take there and back, decode time, and lost packets |
 
 Caps Lock still works on the remote computer, also where a remapper there makes it Escape or a modifier: Tailview sends it along with the first key that isn't one of these, or when you let go of it after a tap. Held on its own and let go of, it does nothing.
@@ -79,6 +80,7 @@ Caps Lock still works on the remote computer, also where a remapper there makes 
 shortcuts-here=Ctrl+Alt+Z
 full-screen=Caps+F
 disconnect=Caps+Backspace
+sound=Caps+U
 numbers=none
 ```
 
@@ -87,6 +89,14 @@ A shortcut is one key with any of Caps, Ctrl, Alt, Shift, and Super before it. T
 Super chords, Super+Tab included, reach the remote desktop because Tailview asks Hyprland to stop acting on its own shortcuts while the window has focus. Only a binding made to ignore that request still acts here. Caps + Return hands the shortcuts back to Hyprland without disconnecting, to switch workspaces while the picture keeps coming. If a launcher or switcher takes the keys from the window anyway, the keys you were holding are let go of on the remote computer.
 
 A key remapper on this computer, such as Kanata or keyd, should leave Tailview's window alone, so each key reaches the remote computer as you pressed it and the remote's own remapper maps it. Otherwise both computers map each key, one after the other. With Kanata, that takes a layer that maps every key to itself, switched to while a window with the app ID `tailview` has focus. While this computer has its shortcuts back, the window's title starts with `⌂ `, so the remapper can bring back the ones it makes itself.
+
+### Sound
+
+What the computer you watch plays comes out of this one. While someone watches it, its desktop plays to a speaker called Tailview, so its own speakers are quiet; when the last viewer leaves, it goes back to the one it had. That takes three seconds, so a viewer that reconnects doesn't make it switch twice, or some twenty when the viewer dies without a goodbye. Tailview's speaker has a volume of its own there, which the desktop remembers, and the volume keys, going to that computer like every other key, change it.
+
+Caps + M leaves the sound to the computer itself, for as long as you watch, and takes it again. Someone at the computer can also pick another output there, which stays picked. Two windows on one computer play the sound once, and two computers that watch the same one each play it.
+
+Both sides need PipeWire, which Omarchy and most desktops have. A host started with `--no-sound` keeps its sound to itself.
 
 ## Watch an Android device
 
@@ -148,9 +158,13 @@ On the host, the screen goes from the compositor to the network without the CPU 
 
 Hyprland paints a window with a `no_screen_share` rule, as desktops give password managers, black in every copy of the screen, and the viewer's picture is one. So that whoever watches can use such a window, the host lifts the rule for the windows on a screen while someone watches it, and gives it back when the window leaves that screen, the viewer leaves, or the host stops. It lists what it lifted in Hyprland's own folder, so if the host dies, the next one gives the rule back.
 
+The host's speaker is a PipeWire stream that takes sound, which the host makes when the first viewer wants it and sets as the desktop's configured default, since a speaker made with a high priority loses to one the user picked once. The setting it had is put back after. Should the host die, its speaker is gone, and WirePlumber turns to the one it knows from before. The sound goes as Opus at 128 kbit/s, ten milliseconds to a packet, and each packet carries the one before it as well (RFC 2198), so a single lost packet is never missed. While nothing plays, nothing is sent.
+
 A screen of the viewer's own is a headless output Hyprland makes on the host's request socket, `TAILVIEW-1` and up, with a monitor rule set first so it starts at the viewer's size, scale, and refresh rate. Its size is the nearest Hyprland can make, no larger than the window: a whole number of logical pixels at a scale in 120ths, and even pixels for the encoder, within the largest picture the GPU's encoder says it takes. The host's own monitors are the ones the kernel lists as connectors; their settings are saved inside Hyprland while they mirror the screen, so a host that dies still leaves them to the next one to give back. Hyprland applies a monitor's settings on its next frame, so the host waits for each change to show in Hyprland's monitor list, and gives the monitors their settings back before the screen goes: a screen that goes while every other monitor mirrors it leaves Hyprland with no monitor in use, and focusing a window then, as Omarchy does when a monitor goes, crashes Hyprland. Windows are carried by their addresses, which stay the same while Omarchy renumbers workspaces by monitor. A viewer that drops out and reconnects finds its screen, and the windows on it, for as long as the host waits for a dropped viewer.
 
 On the viewer, Tailview's own RTP receiver puts the stream back together, asks for lost packets again, and asks for a keyframe after a loss it can't repair rather than showing a smeared picture. libavcodec decodes each frame with VA-API on the GPU, or on the CPU without one. Pointer moves go on a fast unordered channel, with one resend on the reliable channel when the pointer stops, so the last position always lands; clicks, drags, and keys go on the reliable channel. When the host's desktop moves its pointer, the viewer moves its own to the same place (pointer-warp), so the next touch goes on from where the pointer is seen. The viewer also listens on a Wayland keyboard of its own for the compositor moving the keys away from its window: Qt hears of that only when the window stops being the active one, and a launcher that takes the keys over it doesn't make it stop.
+
+The viewer plays each packet of sound as late as the latest ones of the last ten to twenty seconds needed, from 10 to 120 ms, so it waits hardly at all on a good network and longer on a bad one. What still comes too late is guessed from what was before. The two computers' clocks never run quite alike, so it has PipeWire play up to half a percent faster or slower to stay with the host, too little to hear. After five seconds without sound, the speaker may rest. A computer that is watched itself plays what it watches on its real speaker, past the Tailview one, or two computers watching each other would send the same sound around.
 
 The viewer hands each decoded frame to the compositor where it lies in the GPU's memory, on a surface of its own over the window (a subsurface with a linux-dmabuf buffer, a viewport for its size, and color-representation for its colors). The window then draws only the list and the notices, on the CPU, and never loads OpenGL, which would keep some 100 MB of buffers and shaders. The notices over the picture are small windows over that surface. A compositor that doesn't take the frames, or a GPU that doesn't decode both H.264 and H.265, gets a window drawn with OpenGL, which draws the frames from the same place. Setting `QSG_RHI_BACKEND=opengl` asks for that too.
 
@@ -173,13 +187,14 @@ tailview probe http://studio:7450 --seconds 5
 tailview probe http://studio:7450 --codec h264 --max 1920x1080 --png /tmp/frame.png
 tailview probe http://studio:7450 --point 0.5,0.5 --type 'hello from tailview'
 tailview probe http://studio:7450 --screen 1600x1000 --scale 1.25 --resize 1280x800
+tailview probe http://studio:7450 --sound /tmp/heard.wav
 ```
 
 `tailview probe --help` lists its options.
 
 ## Build
 
-On Arch, with `qt6-base qt6-declarative qt6-wayland qt6-svg ffmpeg libva libdrm mesa libxkbcommon wayland wayland-protocols openssl cmake git` installed:
+On Arch, with `qt6-base qt6-declarative qt6-wayland qt6-svg ffmpeg libva libdrm mesa libxkbcommon wayland wayland-protocols libpipewire opus openssl cmake git` installed:
 
 ```sh
 bin/build
@@ -191,7 +206,8 @@ The last line puts Tailview in the app launcher for your user.
 
 ## Limits
 
-- No sound, clipboard, or file transfer, for computers and Android devices alike.
+- No clipboard or file transfer, for computers and Android devices alike, and no sound from Android devices.
+- Sound goes one way: the microphone here doesn't reach the computer you watch.
 - The viewer is this app only; there is no browser or phone viewer.
 - Computers have to run Linux. Sharing also needs a wlroots desktop such as Hyprland and a GPU that encodes through VA-API or Vulkan, so a GNOME or KDE computer can watch but can't share.
 - On a computer, a screen of the viewer's own needs Hyprland; other wlroots desktops share their real displays only. Hyprland before 0.57 is spoken to with keywords, which hasn't been tried.
