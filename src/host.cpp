@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "clipboardshare.h"
 #include "coveredwindows.h"
 #include "desktop.h"
 #include "desktopwatch.h"
@@ -118,9 +119,11 @@ int runHost(const QStringList &arguments) {
                                               QStringLiteral("path"));
     const QCommandLineOption noSoundOption(QStringLiteral("no-sound"),
                                            QStringLiteral("Keeps the sound on this computer: viewers get the picture only."));
+    const QCommandLineOption noClipboardOption(QStringLiteral("no-clipboard"),
+                                               QStringLiteral("Keeps what is copied on this computer here, and takes nothing from viewers."));
     const QCommandLineOption localOption(QStringLiteral("allow-local"),
                                          QStringLiteral("Lets this computer's own loopback watch too, for tests."));
-    parser.addOptions({portOption, addressOption, nameOption, renderNodeOption, noSoundOption, localOption});
+    parser.addOptions({portOption, addressOption, nameOption, renderNodeOption, noSoundOption, noClipboardOption, localOption});
     parser.process(arguments);
     Log::open(QStringLiteral("host"));
     say(QStringLiteral("tailview %1 host starting; this log is %2").arg(QCoreApplication::applicationVersion(), Log::path()));
@@ -195,10 +198,16 @@ int runHost(const QStringList &arguments) {
     hooks.input = [&desktop](const QString &display) { return desktop.createInput(display); };
     if (!parser.isSet(noSoundOption))
         hooks.sound = [] { return std::make_unique<SoundSink>(); };
+    std::unique_ptr<ClipboardShare> clipboard;
+    if (!parser.isSet(noClipboardOption))
+        clipboard = ClipboardShare::ofDesktop();
+    hooks.clipboard = clipboard.get();
     // Its own connection to Hyprland, so its questions never wait behind a
     // screen being made.
     Hyprland watchedHyprland;
     DesktopWatch desktopWatch(watchedHyprland.isAvailable() ? &watchedHyprland : nullptr);
+    if (clipboard)
+        QObject::connect(&desktopWatch, &DesktopWatch::lockedChanged, clipboard.get(), &ClipboardShare::setLocked);
     desktopWatch.start();
     hooks.desktopState = [&desktopWatch](const QString &display) { return desktopWatch.state(display); };
     if (watchedHyprland.isAvailable()) {

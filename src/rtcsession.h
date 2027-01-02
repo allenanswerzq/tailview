@@ -1,8 +1,8 @@
 #pragma once
 
 // One WebRTC session with a Tailview host: receive-only video and sound, an ordered
-// "input" channel, and an unordered "mouse" channel for pointer moves. The
-// video's RTP goes through this viewer's own VideoReceiver.
+// "input" channel, an unordered "mouse" channel for pointer moves, and one for
+// the clipboard. The video's RTP goes through this viewer's own VideoReceiver.
 
 #include <QByteArray>
 #include <QObject>
@@ -64,6 +64,9 @@ public:
     // open and idle, so a late move never holds up a newer one.
     bool sendHover(const QByteArray &message);
     bool sendText(const QString &text);
+    // Only to a host that said it takes it: one from before there was a
+    // clipboard would take it for input.
+    void sendClipboard(const QByteArray &data, bool text);
     void requestKeyframe();
 
     Negotiated negotiated() const;
@@ -81,6 +84,8 @@ signals:
     void stateChanged(RtcSession::State state);
     void inputOpened();
     void hostMessage(const QByteArray &data, bool text);
+    void clipboardOpened();
+    void clipboardMessage(const QByteArray &data, bool text);
     // The host has something to hear, the first in a while.
     void soundCame();
     // A line for the log.
@@ -101,6 +106,7 @@ private:
     std::shared_ptr<rtc::Track> m_soundTrack;
     std::shared_ptr<rtc::DataChannel> m_input;
     std::shared_ptr<rtc::DataChannel> m_mouse;
+    std::shared_ptr<rtc::DataChannel> m_clipboard;
 
     // Guards everything the network thread and the timer share.
     mutable std::mutex m_mutex;

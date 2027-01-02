@@ -11,6 +11,7 @@
 
 #include <rtc/rtc.hpp>
 
+#include "clipboardshare.h"
 #include "log.h"
 #include "rtcsettings.h"
 #include "rtcwords.h"
@@ -34,6 +35,8 @@ constexpr int64_t kPointerRestUs = 100000;
 // Giving a screen the keys takes the desktop a few milliseconds; a desktop that
 // doesn't answer holds a viewer's input this long at most.
 constexpr int kWaitForKeysMs = 200;
+// The viewer's channel for the clipboard; every other one is for its input.
+constexpr char kClipboardChannel[] = "clipboard";
 // Two places on the screen this close are one, in pixels of its layout.
 constexpr double kPointerSlack = 2;
 
@@ -203,8 +206,22 @@ void HostSession::answer(const QString &offer, const QHostAddress &local, Answer
                 later([self] { self->gathered(); });
         });
         m_pc->onDataChannel([later, self](std::shared_ptr<rtc::DataChannel> channel) {
-            std::weak_ptr<rtc::DataChannel> weak = channel;
-            channel->onMessage([later, self, weak](rtc::message_variant data) {
+            if (channel->label() == kClipboardChannel) {
+                later([self, channel] { self->channelArrived(channel); });
+                channel->onMessage([later, self](rtc::message_variant data) {
+                    QByteArray bytes;
+                    const bool text = std::holds_alternative<std::string>(data);
+                    std::visit([&bytes](const auto &message) {
+                        bytes = QByteArray(reinterpret_cast<const char *>(message.data()), qsizetype(message.size()));
+                    }, data);
+                    later([self, bytes, text] {
+                        if (self->m_clipboard)
+                            self->m_clipboard->arrived(bytes, text);
+                    });
+                });
+                return;
+            }
+            channel->onMessage([later, self](rtc::message_variant data) {
                 if (const auto *text = std::get_if<std::string>(&data)) {
                     const QString message = QString::fromStdString(*text);
                     later([self, message] { self->textArrived(message); });
@@ -325,6 +342,8 @@ void HostSession::channelArrived(const std::shared_ptr<rtc::DataChannel> &channe
         return;
     }
     m_channels.push_back(channel);
+    if (channel->label() == kClipboardChannel)
+        openClipboard(channel);
     if (channel->label() != "input")
         return;
     m_inputChannel = channel;
@@ -335,6 +354,26 @@ void HostSession::channelArrived(const std::shared_ptr<rtc::DataChannel> &channe
     m_beat.start(kBeatMs);
     m_summary.start(kSummaryMs);
     beat();
+}
+
+void HostSession::openClipboard(const std::shared_ptr<rtc::DataChannel> &channel) {
+    if (!m_share || m_clipboard)
+        return;
+    m_clipboard = new ClipboardChannel(
+        m_peer,
+        [channel](const QByteArray &data, bool text) {
+            try {
+                if (!channel->isOpen())
+                    return;
+                if (text)
+                    channel->send(data.toStdString());
+                else
+                    channel->send(reinterpret_cast<const std::byte *>(data.constData()), size_t(data.size()));
+            } catch (const std::exception &) {
+            }
+        },
+        this);
+    m_share->add(m_clipboard);
 }
 
 void HostSession::inputArrived(const protocol::InputEvent &event, int64_t arrivedUs) {
@@ -556,6 +595,8 @@ void HostSession::end(const QString &why) {
     m_dropLimit.stop();
     m_waitLimit.stop();
     m_waiting.clear();
+    if (m_clipboard)
+        m_share->remove(m_clipboard);
     if (m_source)
         m_source->stop();
     if (m_input)

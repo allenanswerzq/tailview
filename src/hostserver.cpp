@@ -460,6 +460,7 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
     session->setDesktopState(m_hooks.desktopState);
     session->setPeer(peer);
     session->offerSound(bool(m_hooks.sound), offer.value("sound").toBool(true));
+    session->shareClipboard(m_hooks.clipboard);
     connect(session, &HostSession::soundChanged, this, &HostServer::updateSound);
     m_sessions.append(session);
     connect(session, &HostSession::ended, this, [this, session, peer](const QString &why) {
@@ -502,7 +503,8 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
 
     QPointer<QTcpSocket> guard(socket);
     const QHostAddress local = TailnetGuard::plain(socket->localAddress());
-    QJsonObject reply{{"sessionID", id}, {"codec", codec}, {"sound", bool(m_hooks.sound)}};
+    QJsonObject reply{{"sessionID", id}, {"codec", codec}, {"sound", bool(m_hooks.sound)},
+                      {"clipboard", m_hooks.clipboard != nullptr}};
     if (!screen.isEmpty())
         reply["screen"] = spec.toJson();
     session->answer(offer.value("sdp").toString(), local,

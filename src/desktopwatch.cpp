@@ -61,6 +61,7 @@ void DesktopWatch::setLocked(int locked, const char *how) {
                           : QStringLiteral("The session unlocked (as %1 says)."))
                       .arg(QLatin1String(how)));
     m_locked = locked;
+    emit lockedChanged(locked == 1);
 }
 
 void DesktopWatch::poll() {

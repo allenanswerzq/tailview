@@ -27,6 +27,7 @@
 #include "hostparts.h"
 #include "screenspec.h"
 
+class ClipboardShare;
 class HostSession;
 class QTcpSocket;
 
@@ -92,6 +93,8 @@ public:
         std::function<std::unique_ptr<InputSink>(const QString &display)> input;
         // What the computer plays, where it has any sound to send.
         std::function<std::unique_ptr<SoundSource>()> sound;
+        // Its clipboard, where it shares it; outlives the server.
+        ClipboardShare *clipboard = nullptr;
         // A screen of a viewer's own, where the desktop can make one: done
         // gets its display once it is there, or why not. Each done runs on
         // this thread, later or at once.

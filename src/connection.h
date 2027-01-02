@@ -11,6 +11,7 @@
 #include "session.h"
 #include "soundplayer.h"
 
+class ClipboardChannel;
 class QNetworkAccessManager;
 
 class Connection : public Session {
@@ -49,6 +50,7 @@ protected:
 
 private:
     void hostMessage(const QByteArray &data, bool text);
+    void openClipboard();
     // Before the first picture: opens the session should the screen there
     // sleep, and asks for a keyframe should the host's pictures not show.
     void awaitPicture(const LinkWatch::Beat &beat);
@@ -67,6 +69,8 @@ private:
     MakeOutput m_makeOutput;
     std::unique_ptr<SoundOutput> m_output;
     QTimer m_soundWatch;
+    ClipboardChannel *m_clipboard = nullptr;
+    bool m_hasClipboard = false;
     bool m_hasSound = false;
     bool m_soundHere = true;
     int m_soundFailures = 0;

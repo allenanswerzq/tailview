@@ -117,6 +117,7 @@ lost, and 2 when the run could not start or had to stop.
 - badlink.py: the bad network test, below
 - loss.py: the lost pictures test, below
 - sound.py: the sound test, below
+- clipboard.py: the clipboard test, below
 
 ## Moving windows about
 
@@ -224,3 +225,23 @@ The viewer's display can't be one you have borrowed, since its window gets no
 keys there. --host and --viewer try other builds, and --keep leaves the
 recordings and logs in a folder. It needs pipewire, wireplumber, dbus-daemon
 and grim.
+
+## The clipboard
+
+clipboard.py needs no other computer either. It copies and pastes with wl-copy
+and wl-paste on a host and on the computer that watches it, both ways: text,
+HTML, a large picture, one that is too large, files, which stay where they
+are, many copies in a row, a password that is cleared again, with one window
+open and with two, across a restart of the host, and after the window closed.
+It counts how often something is put on each clipboard, so a copy that goes
+around in circles shows.
+
+    tests/stress/clipboard.py --host-display wayland-agent-NNN \
+        --display wayland-agent-MMM
+
+Agent displays keep programs without the keys away from their clipboard, so
+it runs a Hyprland in each of the two and the Tailview in that. Your own
+clipboard is never touched. --hyprland picks which Hyprland, --host and
+--viewer try another build on one side, and --old is for a version that
+didn't share its clipboard yet: the two have to get along, and nothing may
+travel. --keep leaves the logs in a folder.

@@ -2,12 +2,14 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace {
@@ -40,4 +42,20 @@ int programs::becomeScreen(char **arguments) {
 QString programs::screen() {
     static const int kept = ::open(find(QStringLiteral("tailview-screen")).toUtf8().constData(), O_PATH | O_CLOEXEC);
     return QStringLiteral("/proc/%1/fd/%2").arg(getpid()).arg(kept);
+}
+
+bool programs::keepCopied(const QByteArray &clip) {
+    // In memory, since it may be anything, and through a name, since the
+    // other one opens it after this one is gone.
+    const int fd = memfd_create("tailview-clip", MFD_CLOEXEC);
+    QFile file;
+    if (fd < 0 || !file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle) || file.write(clip) != clip.size()
+        || !file.flush())
+        return false;
+    QProcess process;
+    process.setProgram(find(QStringLiteral("tailview-clipboard")));
+    process.setStandardInputFile(QStringLiteral("/proc/%1/fd/%2").arg(getpid()).arg(fd));
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    return process.startDetached();
 }

@@ -30,6 +30,8 @@ struct ServerOptions {
     int maxSize = 0;
     // A display of its own in this shape, when valid.
     ScreenSpec screen;
+    // Whether it says what is copied there.
+    bool clipboard = false;
 };
 
 // Where the server's file goes on the device, which it deletes itself.
@@ -61,6 +63,20 @@ private:
     VideoReceiver::Stats m_stats;
 };
 
+// What the server says on the control socket, in pieces of any size.
+class DeviceReader {
+public:
+    void read(const QByteArray &data);
+
+    // Text was copied there.
+    std::function<void(const QByteArray &text)> onCopied;
+
+private:
+    QByteArray m_buffer;
+    // It said something this doesn't know, and where that ends neither.
+    bool m_lost = false;
+};
+
 // Turns the viewer's input into the server's. The left button is a finger,
 // the right one goes back, the middle one goes home and the forward one shows
 // the apps in use; a wheel scrolls. With Control held the finger has a second
@@ -89,6 +105,10 @@ QByteArray wake();
 QByteArray resetVideo();
 // Has the display made for the viewer take this shape.
 QByteArray resizeDisplay(const QSize &size);
+
+// Puts text on the clipboard there, which may be this long.
+inline constexpr qsizetype kLongestText = (1 << 18) - 14;
+QByteArray setClipboard(const QByteArray &text);
 
 // The usage of a key on a USB keyboard for its DOM code, 0 for one it hasn't.
 uint8_t keyUsage(const QByteArray &domCode);

@@ -138,16 +138,23 @@ QString RtcSession::createOffer(CodecChoice codec, QString *error) {
         unordered.reliability.unordered = true;
         unordered.reliability.maxRetransmits = 0;
         m_mouse = m_pc->createDataChannel("mouse", unordered);
+        m_clipboard = m_pc->createDataChannel("clipboard");
+        // Hands on what comes on a channel.
+        const auto hear = [this](rtc::DataChannel &channel, void (RtcSession::*came)(const QByteArray &, bool)) {
+            channel.onMessage([this, came](rtc::message_variant data) {
+                if (const auto *text = std::get_if<std::string>(&data)) {
+                    QByteArray bytes(text->data(), qsizetype(text->size()));
+                    post([this, came, bytes] { emit (this->*came)(bytes, true); });
+                } else if (const auto *binary = std::get_if<rtc::binary>(&data)) {
+                    QByteArray bytes(reinterpret_cast<const char *>(binary->data()), qsizetype(binary->size()));
+                    post([this, came, bytes] { emit (this->*came)(bytes, false); });
+                }
+            });
+        };
         m_input->onOpen([this] { post([this] { emit inputOpened(); }); });
-        m_input->onMessage([this](rtc::message_variant data) {
-            if (const auto *text = std::get_if<std::string>(&data)) {
-                QByteArray bytes(text->data(), qsizetype(text->size()));
-                post([this, bytes] { emit hostMessage(bytes, true); });
-            } else if (const auto *binary = std::get_if<rtc::binary>(&data)) {
-                QByteArray bytes(reinterpret_cast<const char *>(binary->data()), qsizetype(binary->size()));
-                post([this, bytes] { emit hostMessage(bytes, false); });
-            }
-        });
+        hear(*m_input, &RtcSession::hostMessage);
+        m_clipboard->onOpen([this] { post([this] { emit clipboardOpened(); }); });
+        hear(*m_clipboard, &RtcSession::clipboardMessage);
 
         rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
         // Payload types as Chrome numbers them. Every codec gets NACK, PLI,
@@ -310,8 +317,9 @@ void RtcSession::close() {
     m_wake.notify_all();
     if (m_timer.joinable())
         m_timer.join();
-    if (m_input)
-        m_input->resetCallbacks();
+    for (const auto &channel : {m_input, m_clipboard})
+        if (channel)
+            channel->resetCallbacks();
     if (m_pc) {
         m_pc->resetCallbacks();
         try {
@@ -325,6 +333,7 @@ void RtcSession::close() {
     }
     m_input.reset();
     m_mouse.reset();
+    m_clipboard.reset();
     m_video.reset();
     m_soundTrack.reset();
     m_pc.reset();
@@ -356,6 +365,19 @@ bool RtcSession::sendText(const QString &text) {
         return m_input->send(text.toStdString());
     } catch (const std::exception &) {
         return false;
+    }
+}
+
+void RtcSession::sendClipboard(const QByteArray &data, bool text) {
+    try {
+        if (!m_clipboard || !m_clipboard->isOpen())
+            return;
+        if (text)
+            m_clipboard->send(data.toStdString());
+        else
+            m_clipboard->send(reinterpret_cast<const std::byte *>(data.constData()), size_t(data.size()));
+    } catch (const std::exception &) {
+        // The connection is going; the next one starts over.
     }
 }
 

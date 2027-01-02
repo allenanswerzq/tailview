@@ -28,11 +28,21 @@ enum MessageType : uint8_t {
     InjectTouch = 2,
     InjectScroll = 3,
     BackOrScreenOn = 4,
+    SetClipboard = 9,
     UhidCreate = 12,
     UhidInput = 13,
     ResetVideo = 17,
     ResizeDisplay = 21,
 };
+
+// What the server says itself.
+enum DeviceMessageType : uint8_t {
+    CopiedThere = 0,
+    ClipboardSet = 1,
+    KeyboardLights = 2,
+};
+// The longest of those.
+constexpr qsizetype kLongestMessage = 1 << 18;
 
 // Android's MotionEvent and KeyEvent numbers.
 constexpr int kDown = 0;
@@ -152,7 +162,7 @@ QByteArray serverCommand(const ServerOptions &options) {
         // This end connects, over adb; the device needs no way back here.
         "tunnel_forward=true",
         "audio=false",
-        "clipboard_autosync=false",
+        options.clipboard ? "clipboard_autosync=true" : "clipboard_autosync=false",
         // Watching counts as using it, or its screen would go dark.
         "keep_active=true",
     };
@@ -224,6 +234,43 @@ void VideoReader::read(const QByteArray &data, int64_t nowUs) {
         m_stats.keyframes += frame.keyframe;
         if (onFrame)
             onFrame(std::move(frame));
+    }
+    m_buffer.remove(0, at);
+}
+
+void DeviceReader::read(const QByteArray &data) {
+    if (m_lost)
+        return;
+    m_buffer += data;
+    qsizetype at = 0;
+    while (at < m_buffer.size()) {
+        const qsizetype left = m_buffer.size() - at;
+        qsizetype size = 0;
+        switch (m_buffer[at]) {
+        case CopiedThere:
+            size = left < 5 ? 0 : 5 + qsizetype(get<quint32>(m_buffer, at + 1));
+            if (size > kLongestMessage) {
+                m_lost = true;
+                m_buffer.clear();
+                return;
+            }
+            if (size > 5 && size <= left && onCopied)
+                onCopied(m_buffer.mid(at + 5, size - 5));
+            break;
+        case ClipboardSet:
+            size = 9;
+            break;
+        case KeyboardLights:
+            size = left < 5 ? 0 : 5 + get<quint16>(m_buffer, at + 3);
+            break;
+        default:
+            m_lost = true;
+            m_buffer.clear();
+            return;
+        }
+        if (size == 0 || size > left)
+            break;
+        at += size;
     }
     m_buffer.remove(0, at);
 }
@@ -341,6 +388,15 @@ QByteArray wake() {
 
 QByteArray resetVideo() {
     return QByteArray(1, char(ResetVideo));
+}
+
+QByteArray setClipboard(const QByteArray &text) {
+    QByteArray out(1, char(SetClipboard));
+    // It needn't say when it did, nor press Paste after.
+    put(out, quint64(0));
+    put(out, uint8_t(0));
+    put(out, quint32(text.size()));
+    return out + text;
 }
 
 QByteArray resizeDisplay(const QSize &size) {

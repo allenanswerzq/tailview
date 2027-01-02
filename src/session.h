@@ -19,6 +19,7 @@
 #include "screenspec.h"
 #include "videoreceiver.h"
 
+class ClipboardShare;
 class VideoDecoder;
 
 class Session : public QObject {
@@ -78,8 +79,11 @@ public:
     virtual bool hasSound() const { return false; }
     virtual bool soundHere() const { return false; }
     virtual void setSoundHere(bool) {}
+    // What is copied here or there can be pasted on both, while it lasts.
+    // Before start(); it has to outlive the session.
+    void shareClipboard(ClipboardShare *share) { m_share = share; }
     // Whether the viewer's window is the active one, as LinkWatch::setTyping says.
-    void setTyping(bool typing);
+    virtual void setTyping(bool typing);
 
 signals:
     void stateChanged();
@@ -119,6 +123,7 @@ protected:
     static constexpr int kPingMs = 1000;
 
     QPointer<VideoDecoder> m_decoder;
+    ClipboardShare *m_share = nullptr;
     QUrl m_host;
     Options m_options;
     // Goes up with every try, so an answer to an earlier one is known.

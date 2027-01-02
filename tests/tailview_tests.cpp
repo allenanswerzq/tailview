@@ -41,6 +41,7 @@
 
 #include "adb.h"
 #include "backend.h"
+#include "clipboardshare.h"
 #include "connection.h"
 #include "coveredwindows.h"
 #include "gpubuffer.h"
@@ -50,6 +51,7 @@
 #include "hyprland.h"
 #include "inputpacer.h"
 #include "linkwatch.h"
+#include "phoneclipboard.h"
 #include "phonesession.h"
 #include "pointerwatch.h"
 #include "protocol.h"
@@ -943,6 +945,8 @@ public:
     QByteArray pushed, control;
     QList<QByteArray> services;
     QPointer<QTcpSocket> video;
+    // Where its server says what is copied there.
+    QPointer<QTcpSocket> controls;
 
 private:
     static QByteArray framed(const QByteArray &text) {
@@ -996,6 +1000,8 @@ private:
             if (request.startsWith("localabstract:") && !video) {
                 video = socket;
                 socket->write(phoneHello(QSize(320, 240)) + phonePacket(picture, 1000, true));
+            } else if (request.startsWith("localabstract:")) {
+                controls = socket;
             } else if (request.startsWith("exec:head")) {
                 pushed.clear();
             }
@@ -1025,6 +1031,100 @@ private:
 void type(QWindow *window, const char *text) {
     for (const char *c = text; *c; ++c)
         QTest::keyClick(window, *c);
+}
+
+// A desktop's clipboard, without the desktop.
+class FakeClipboard : public Clipboard {
+public:
+    bool isEmpty() const override { return clip.parts.isEmpty(); }
+    QByteArray id() const override { return clip.id; }
+    qint64 copiedAt() const override { return clip.copiedAt; }
+    void read(std::function<void(const Clip &clip)> done) override {
+        ++reads;
+        QTimer::singleShot(0, this, [this, done = std::move(done), id = clip.id] {
+            if (id == clip.id)
+                done(clip);
+        });
+    }
+    void put(const Clip &other) override {
+        clip = other;
+        puts << other;
+    }
+    void drop(const QByteArray &id) override {
+        if (own().id == id)
+            clear();
+    }
+    Clip own() const override { return !puts.isEmpty() && puts.last().id == clip.id ? clip : Clip(); }
+
+    // A program copies something, this long ago.
+    void copy(const QList<Clip::Part> &parts, bool secret = false, qint64 agoMs = 0) {
+        clip = {Clip::newId(), parts, secret, QDateTime::currentMSecsSinceEpoch() - agoMs};
+        emit changed();
+    }
+    void copy(const QByteArray &text, bool secret = false, qint64 agoMs = 0) {
+        copy(QList<Clip::Part>{{Clip::kText, text}}, secret, agoMs);
+    }
+    void clear() {
+        clip = {};
+        emit changed();
+    }
+
+    Clip clip;
+    // What came from elsewhere.
+    QList<Clip> puts;
+    int reads = 0;
+};
+
+// A computer's clipboard and what shares it.
+struct Copies {
+    FakeClipboard *board = new FakeClipboard;
+    ClipboardShare share{std::unique_ptr<Clipboard>(board)};
+};
+
+// A window between two computers, as far as the clipboard goes.
+class Wire {
+public:
+    Wire(Copies &one, const QString &oneName, Copies &other, const QString &otherName)
+        : m_one(one), m_other(other),
+          m_here(otherName, [this](const QByteArray &data, bool text) { pass(m_there, data, text); }),
+          m_there(oneName, [this](const QByteArray &data, bool text) { pass(m_here, data, text); }) {
+        m_one.share.add(&m_here);
+        m_other.share.add(&m_there);
+    }
+    ~Wire() {
+        m_one.share.remove(&m_here);
+        m_other.share.remove(&m_there);
+    }
+
+    // The most of a clip that was under way at once.
+    qsizetype most = 0;
+
+private:
+    void pass(ClipboardChannel &to, const QByteArray &data, bool text) {
+        m_under += text ? 0 : data.size();
+        most = std::max(most, m_under);
+        QTimer::singleShot(0, &to, [this, &to, data, text] {
+            m_under -= text ? 0 : data.size();
+            to.arrived(data, text);
+        });
+    }
+
+    Copies &m_one;
+    Copies &m_other;
+    qsizetype m_under = 0;
+    ClipboardChannel m_here;
+    ClipboardChannel m_there;
+};
+
+// Long enough for anything under way to come.
+void settle() {
+    QTest::qWait(30);
+}
+
+QByteArray noise(qsizetype size) {
+    QByteArray data(size, '\0');
+    QRandomGenerator::global()->fillRange(reinterpret_cast<quint32 *>(data.data()), size / 4);
+    return data;
 }
 
 } // namespace
@@ -1998,6 +2098,298 @@ private slots:
         connection.stop();
         QTRY_COMPARE(server.sessionCount(), 0);
         QVERIFY(received->releases >= 1);
+    }
+
+    void whatIsCopiedHasOneTextHtmlAndPicture() {
+        using Types = QList<QByteArray>;
+        QCOMPARE(typesToTake({"TEXT", "STRING", "text/plain", "text/plain;charset=UTF-8", "text/html", "text/_moz_htmlinfo"}),
+                 (Types{"text/plain;charset=UTF-8", "text/html"}));
+        QCOMPARE(typesToTake({"image/bmp", "image/png", "image/jpeg"}), Types{"image/png"});
+        QCOMPARE(typesToTake({"image/jpeg", "SAVE_TARGETS"}), Types{"image/jpeg"});
+        QCOMPARE(typesToTake({"text/uri-list", "application/x-color"}), Types());
+
+        Clip clip{Clip::newId(), {{Clip::kText, "héllo"}, {"image/png", QByteArray("\0\1\2", 3)}}, true, 1234567890123};
+        QVERIFY(Clip::isId(clip.id));
+        QVERIFY(!Clip::isId("../" + clip.id));
+        const Clip same = Clip::unpacked(clip.packed());
+        QCOMPARE(same.id, clip.id);
+        QCOMPARE(same.parts.size(), 2);
+        QCOMPARE(same.text(), QByteArray("héllo"));
+        QCOMPARE(same.parts[1].data, clip.parts[1].data);
+        QVERIFY(same.secret);
+        QCOMPARE(same.copiedAt, clip.copiedAt);
+        QVERIFY(Clip::unpacked(clip.packed().chopped(1)).parts.isEmpty());
+        QVERIFY(Clip::unpacked({}).parts.isEmpty());
+    }
+
+    void theNewestCopyWinsEverywhere() {
+        Copies desk, den, attic;
+        desk.board->copy("old", false, 5000);
+        den.board->copy("newer", false, 1000);
+        Wire first(desk, "desk", den, "den");
+        QTRY_COMPARE(desk.board->clip.text(), QByteArray("newer"));
+        settle();
+        QVERIFY(den.board->puts.isEmpty());
+
+        // On to a third one, and from there all the way back, each time once.
+        Wire second(den, "den", attic, "attic");
+        QTRY_COMPARE(attic.board->clip.text(), QByteArray("newer"));
+        settle();
+        attic.board->copy("from the attic");
+        QTRY_COMPARE(desk.board->clip.text(), QByteArray("from the attic"));
+        settle();
+        QCOMPARE(desk.board->puts.size(), 2);
+        QCOMPARE(den.board->puts.size(), 1);
+        QCOMPARE(attic.board->puts.size(), 1);
+
+        // All three watching one another: what comes back around is known.
+        Wire third(attic, "attic", desk, "desk");
+        desk.board->copy("round");
+        QTRY_COMPARE(attic.board->clip.text(), QByteArray("round"));
+        QTRY_COMPARE(den.board->clip.text(), QByteArray("round"));
+        settle();
+        QCOMPARE(desk.board->puts.size(), 2);
+        QCOMPARE(den.board->puts.size(), 2);
+        QCOMPARE(attic.board->puts.size(), 2);
+
+        // Many at once end with the last one everywhere.
+        for (int i = 0; i < 50; ++i) {
+            desk.board->copy("desk " + QByteArray::number(i));
+            if (i % 7 == 0)
+                QTest::qWait(1);
+        }
+        QTRY_COMPARE(attic.board->clip.text(), QByteArray("desk 49"));
+        QTRY_COMPARE(den.board->clip.text(), QByteArray("desk 49"));
+        settle();
+        QCOMPARE(desk.board->puts.size(), 2);
+
+        // A program that closes takes its copy along; the others keep theirs,
+        // and don't push it back here.
+        desk.board->clear();
+        settle();
+        QCOMPARE(attic.board->clip.text(), QByteArray("desk 49"));
+        QVERIFY(desk.board->isEmpty());
+    }
+
+    void ofTwoCopiesAtOnceOneWinsOnBoth() {
+        for (int round = 0; round < 20; ++round) {
+            Copies desk, den;
+            desk.board->copy("desk");
+            den.board->copy("den");
+            Wire wire(desk, "desk", den, "den");
+            settle();
+            QCOMPARE(desk.board->clip.text(), den.board->clip.text());
+            desk.board->copy("desk again");
+            den.board->copy("den again");
+            settle();
+            QCOMPARE(desk.board->clip.text(), den.board->clip.text());
+            QVERIFY(desk.board->clip.text().endsWith("again"));
+            // One copied while the other's is on its way is newer.
+            den.board->copy({{"image/png", noise(1024 * 1024)}});
+            QTest::qWait(3);
+            desk.board->copy("last");
+            QTRY_COMPARE(den.board->clip.text(), QByteArray("last"));
+            settle();
+            QCOMPARE(desk.board->clip.text(), QByteArray("last"));
+        }
+    }
+
+    void twoWindowsOnOneComputerCopyOnce() {
+        // Each window there is a program of its own.
+        Copies desk, firstWindow, secondWindow;
+        auto first = std::make_unique<Wire>(desk, "desk", firstWindow, "den");
+        Wire second(desk, "desk", secondWindow, "den");
+        desk.board->copy("once");
+        QTRY_COMPARE(firstWindow.board->clip.text(), QByteArray("once"));
+        settle();
+        QCOMPARE(desk.board->reads, 1);
+        QVERIFY(secondWindow.board->puts.isEmpty());
+        // With the first one gone the other takes over.
+        first.reset();
+        QTRY_COMPARE(secondWindow.board->clip.text(), QByteArray("once"));
+        desk.board->copy("twice");
+        QTRY_COMPARE(secondWindow.board->clip.text(), QByteArray("twice"));
+    }
+
+    void aPasswordGoesWhenItIsTakenOff() {
+        Copies desk, den, attic;
+        auto first = std::make_unique<Wire>(desk, "desk", den, "den");
+        Wire second(den, "den", attic, "attic");
+        desk.board->copy("hunter2", true);
+        QTRY_COMPARE(attic.board->clip.text(), QByteArray("hunter2"));
+        QVERIFY(attic.board->clip.secret);
+        QVERIFY(attic.share.toLeaveBehind().parts.isEmpty());
+        desk.board->clear();
+        QTRY_VERIFY(den.board->isEmpty());
+        QTRY_VERIFY(attic.board->isEmpty());
+
+        // Something copied meanwhile stays.
+        desk.board->copy("hunter3", true);
+        QTRY_COMPARE(den.board->clip.text(), QByteArray("hunter3"));
+        settle();
+        den.board->copy("mine");
+        desk.board->clear();
+        QTRY_COMPARE(desk.board->clip.text(), QByteArray("mine"));
+        settle();
+        QCOMPARE(den.board->clip.text(), QByteArray("mine"));
+        QCOMPARE(desk.share.toLeaveBehind().text(), QByteArray("mine"));
+
+        // Nobody could take it back once the connection is gone.
+        desk.board->copy("hunter4", true);
+        QTRY_COMPARE(attic.board->clip.text(), QByteArray("hunter4"));
+        first.reset();
+        QVERIFY(den.board->isEmpty());
+        QTRY_VERIFY(attic.board->isEmpty());
+        QCOMPARE(desk.board->clip.text(), QByteArray("hunter4"));
+        // It comes again with the connection, as it is still there.
+        first = std::make_unique<Wire>(desk, "desk", den, "den");
+        QTRY_COMPARE(den.board->clip.text(), QByteArray("hunter4"));
+    }
+
+    void aLockedDesktopKeepsItsClipboard() {
+        Copies desk, den;
+        den.share.setLocked(true);
+        den.board->copy("private");
+        Wire wire(desk, "desk", den, "den");
+        den.board->copy("private too");
+        settle();
+        QVERIFY(desk.board->isEmpty());
+        QCOMPARE(den.board->reads, 0);
+        den.share.setLocked(false);
+        QTRY_COMPARE(desk.board->clip.text(), QByteArray("private too"));
+    }
+
+    void aBigPictureLeavesRoomForTheKeys() {
+        Copies desk, den;
+        Wire wire(desk, "desk", den, "den");
+        const QByteArray picture = noise(5 * 1024 * 1024 + 17);
+        desk.board->copy({{"text/html", "<img>"}, {"image/png", picture}});
+        QTRY_COMPARE(den.board->puts.size(), 1);
+        QVERIFY(den.board->clip.parts.value(1).data == picture);
+        QVERIFY(wire.most <= ClipboardChannel::kAtMost + ClipboardChannel::kPiece);
+        // One copied while another is on its way takes its place.
+        desk.board->copy({{"image/png", picture}});
+        QTest::qWait(1);
+        desk.board->copy("text after all");
+        QTRY_COMPARE(den.board->clip.text(), QByteArray("text after all"));
+        settle();
+        QCOMPARE(den.board->clip.text(), QByteArray("text after all"));
+    }
+
+    void aSlowLinkIsNotFilledWithAPicture() {
+        // One that takes a megabyte a second, and 30 ms there and back.
+        QElapsedTimer clock;
+        clock.start();
+        double freeAtMs = 0, longestMs = 0;
+        qsizetype arrived = 0;
+        ClipboardChannel *sender = nullptr;
+        ClipboardChannel channel("den", [&](const QByteArray &data, bool text) {
+            if (text)
+                return;
+            freeAtMs = std::max(freeAtMs, double(clock.elapsed())) + data.size() / 1000.0;
+            longestMs = std::max(longestMs, freeAtMs - clock.elapsed());
+            QTimer::singleShot(std::chrono::milliseconds(qint64(freeAtMs) - clock.elapsed() + 30), sender, [&, size = data.size()] {
+                arrived += size;
+                sender->arrived("{\"type\":\"got\"}", true);
+            });
+        });
+        sender = &channel;
+        const QByteArray picture = noise(1000 * 1000);
+        channel.give({Clip::newId(), {{"image/png", picture}}});
+        QTRY_COMPARE_WITH_TIMEOUT(arrived, picture.size(), 15000);
+        // A key never waited behind more than a few pieces of it, and it still
+        // went about as fast as it could.
+        QVERIFY2(longestMs < 120, qPrintable(QString::number(longestMs)));
+        QVERIFY2(clock.elapsed() < 4000, qPrintable(QString::number(clock.elapsed())));
+        qInfo("waited %.0f ms at most, took %lld ms", longestMs, clock.elapsed());
+    }
+
+    void nonsenseOnTheClipboardChannelIsNoClip() {
+        ClipboardChannel channel("den", [](const QByteArray &, bool) {});
+        QSignalSpy given(&channel, &ClipboardLink::given);
+        QSignalSpy told(&channel, &ClipboardLink::told);
+        const QByteArray id = Clip::newId();
+        const auto clip = [&](const QByteArray &type, const QByteArray &size) {
+            channel.arrived("{\"type\":\"clip\",\"id\":\"" + id + "\",\"parts\":[{\"type\":\"" + type + "\",\"size\":" + size + "}]}", true);
+        };
+        clip("text/plain", "99999999999");
+        channel.arrived("x", false);
+        clip("text/plain", "-1");
+        channel.arrived("x", false);
+        clip("text/pl\\nain", "1");
+        channel.arrived("x", false);
+        clip("text/plain", "2");
+        channel.arrived("too much", false);
+        channel.arrived("xx", false);
+        channel.arrived("not json", true);
+        channel.arrived("{\"type\":\"have\",\"id\":\"no id\"}", true);
+        QVERIFY(given.isEmpty() && told.isEmpty());
+        clip("text/plain", "2");
+        channel.arrived("o", false);
+        channel.arrived("k", false);
+        QCOMPARE(given.count(), 1);
+    }
+
+    void aViewerAndItsHostShareTheClipboard() {
+        Copies here, there;
+        there.board->copy("copied before");
+        auto received = std::make_shared<Received>();
+        HostServer::Hooks hooks = testHooks(received);
+        hooks.clipboard = &there.share;
+        HostServer server(loopback(true), hooks);
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        connection.shareClipboard(&here.share);
+        Connection::Options options;
+        options.display = "TEST-1";
+        const QUrl url("http://127.0.0.1:" + QString::number(server.port()));
+        connection.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(here.board->clip.text(), QByteArray("copied before"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+
+        here.board->copy("grüße 你好 🎉");
+        QTRY_COMPARE(there.board->clip.text(), QByteArray("grüße 你好 🎉"));
+        const QByteArray picture = noise(8 * 1024 * 1024 + 3);
+        there.board->copy({{"image/png", picture}});
+        connection.sendInput(protocol::key(true, "KeyA", 0));
+        QTRY_COMPARE(received->events.size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(here.board->puts.size(), 2, 15000);
+        QVERIFY(here.board->clip.parts.value(0).data == picture);
+        QCOMPARE(there.board->puts.size(), 1);
+        // None of that is taken for input.
+        QCOMPARE(received->events.size(), 1);
+
+        // What was copied while they were apart counts as well.
+        connection.stop();
+        QTRY_COMPARE(server.sessionCount(), 0);
+        there.board->copy("apart");
+        QTest::qWait(1000);
+        here.board->copy("later");
+        connection.start(url, options);
+        QTRY_COMPARE_WITH_TIMEOUT(there.board->clip.text(), QByteArray("later"), 15000);
+        QCOMPARE(here.board->clip.text(), QByteArray("later"));
+    }
+
+    void aHostWithoutAClipboardHearsNothingOfOne() {
+        Copies here;
+        auto received = std::make_shared<Received>();
+        HostServer server(loopback(true), testHooks(received));
+        QVERIFY(server.listen(nullptr));
+        QNetworkAccessManager network;
+        VideoDecoder decoder;
+        Connection connection(&network, &decoder);
+        connection.shareClipboard(&here.share);
+        here.board->copy("mine");
+        Connection::Options options;
+        options.display = "TEST-1";
+        connection.start(QUrl("http://127.0.0.1:" + QString::number(server.port())), options);
+        QTRY_COMPARE_WITH_TIMEOUT(connection.state(), Connection::State::Streaming, 15000);
+        here.board->copy("still mine");
+        settle();
+        QCOMPARE(here.board->reads, 0);
+        QVERIFY(received->events.isEmpty());
     }
 
     void aPacketOfSoundCarriesTheOneBefore() {
@@ -3391,6 +3783,66 @@ private slots:
         QVERIFY(reader.failed());
     }
 
+    void aPhoneSaysWhatIsCopiedThere() {
+        QCOMPARE(scrcpy::setClipboard("hé"), QByteArray("\x09\0\0\0\0\0\0\0\0\0\0\0\0\x03h\xc3\xa9", 17));
+        scrcpy::ServerOptions options;
+        QVERIFY(scrcpy::serverCommand(options).contains("clipboard_autosync=false"));
+        options.clipboard = true;
+        QVERIFY(scrcpy::serverCommand(options).contains("clipboard_autosync=true"));
+
+        // Between what it says of other things, however the network cuts it up.
+        const QByteArray said = QByteArray("\0\0\0\0\3one", 8) + QByteArray("\1\0\0\0\0\0\0\0\0", 9)
+                                + QByteArray("\2\0\1\0\1\7", 6) + QByteArray("\0\0\0\0\0", 5) + QByteArray("\0\0\0\0\3two", 8);
+        for (const qsizetype piece : {qsizetype(1), qsizetype(6), said.size()}) {
+            scrcpy::DeviceReader reader;
+            QList<QByteArray> copied;
+            reader.onCopied = [&](const QByteArray &text) { copied << text; };
+            for (qsizetype at = 0; at < said.size(); at += piece)
+                reader.read(said.mid(at, piece));
+            QCOMPARE(copied, (QList<QByteArray>{"one", "two"}));
+            // What it doesn't know it can't read past.
+            reader.read(QByteArray("\x7f", 1) + said);
+            reader.read(said);
+            QCOMPARE(copied.size(), 2);
+        }
+    }
+
+    void aPhoneTakesTheClipboardWhileItIsInUse() {
+        Copies desk;
+        desk.board->copy("before");
+        QList<QByteArray> written;
+        PhoneClipboard phone("phone", [&](const QByteArray &message) { written << message; });
+        const auto copied = [&](const QByteArray &text) {
+            phone.arrived(QByteArray("\0\0\0\0", 4) + char(text.size()) + text);
+        };
+        desk.share.add(&phone);
+        desk.board->copy("now");
+        settle();
+        QVERIFY(written.isEmpty());
+        phone.setInUse(true);
+        QTRY_COMPARE(written, QList<QByteArray>{scrcpy::setClipboard("now")});
+        // It may say so itself, which is no news.
+        copied("now");
+        settle();
+        QVERIFY(desk.board->puts.isEmpty());
+
+        copied("from the phone");
+        QCOMPARE(desk.board->clip.text(), QByteArray("from the phone"));
+        settle();
+        QCOMPARE(written.size(), 1);
+        // It takes no picture, and no more text than it has room for.
+        desk.board->copy(QList<Clip::Part>{{"image/png", "png"}});
+        settle();
+        desk.board->copy(QByteArray(scrcpy::kLongestText + 1, 'x'));
+        settle();
+        QCOMPARE(written.size(), 1);
+        desk.board->copy("hunter2", true);
+        QTRY_COMPARE(written.size(), 2);
+        desk.board->clear();
+        QCOMPARE(written.value(2), scrcpy::setClipboard({}));
+        desk.share.remove(&phone);
+    }
+
     void aPhoneIsToldWhatTheViewerDoes() {
         const QSize video(1000, 2000);
         scrcpy::Input input;
@@ -3477,6 +3929,9 @@ echo '{"Peer": {"a": {"DNSName": "phone.tail.ts.net.", "OS": "android", "Online"
         PhoneSession session(kept, &decoder);
         QSignalSpy needed(&session, &PhoneSession::setupNeeded);
         QSignalSpy ended(&session, &Session::ended);
+        Copies here;
+        session.shareClipboard(&here.share);
+        session.setTyping(true);
         Session::Options options;
         options.display = "screen";
         options.fps = 60;
@@ -3513,6 +3968,12 @@ echo '{"Peer": {"a": {"DNSName": "phone.tail.ts.net.", "OS": "android", "Online"
         adb.control.clear();
         QVERIFY(session.sendInput(protocol::pointerButton(true, 0, 0.5, 0.5, 0, 1)));
         QTRY_VERIFY(adb.control.startsWith(QByteArray("\2\0", 2)));
+        // So does what is copied here, and what is copied there comes here.
+        here.board->copy("copied here");
+        QTRY_VERIFY(adb.control.endsWith(scrcpy::setClipboard("copied here")));
+        QVERIFY(adb.controls);
+        adb.controls->write(QByteArray("\0\0\0\0\5there", 10));
+        QTRY_COMPARE(here.board->clip.text(), QByteArray("there"));
         // It answers, so the link is watched.
         QTRY_VERIFY(session.watch().active());
 

@@ -14,10 +14,12 @@
 #include <cmath>
 
 #include "adb.h"
+#include "clipboardshare.h"
 #include "connection.h"
 #include "heap.h"
 #include "log.h"
 #include "phonesession.h"
+#include "programs.h"
 #include "remotepicture.h"
 #include "videodecoder.h"
 
@@ -121,6 +123,15 @@ Backend::~Backend() {
     // Before the network and the decoder they use.
     delete m_computer;
     delete m_phone;
+    // What came from there can still be pasted once this window is closed.
+    if (const Clip clip = m_share ? m_share->toLeaveBehind() : Clip(); !clip.parts.isEmpty())
+        programs::keepCopied(clip.packed());
+}
+
+void Backend::shareClipboard(std::unique_ptr<ClipboardShare> share) {
+    m_share = std::move(share);
+    for (Session *session : {m_computer, static_cast<Session *>(m_phone)})
+        session->shareClipboard(m_share.get());
 }
 
 QString Backend::state() const {

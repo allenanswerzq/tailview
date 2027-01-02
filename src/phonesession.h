@@ -12,6 +12,8 @@
 #include "scrcpy.h"
 #include "session.h"
 
+class PhoneClipboard;
+
 class PhoneSession : public Session {
     Q_OBJECT
 
@@ -31,6 +33,7 @@ public:
     bool sendInput(const QByteArray &message) override;
     // A finger that isn't down has no place.
     bool sendHover(const QByteArray &) override { return m_control != nullptr; }
+    void setTyping(bool typing) override;
 
 signals:
     // The device answers and won't let this computer in: its owner has to do
@@ -81,6 +84,8 @@ private:
     QByteArray m_echoLine;
     scrcpy::VideoReader m_reader;
     scrcpy::Input m_input;
+    PhoneClipboard *m_clipboard = nullptr;
+    bool m_typing = false;
     QSize m_videoSize;
     struct Ping {
         qint64 sentMs = 0;

@@ -8,6 +8,7 @@
 
 #include <chrono>
 
+#include "clipboardshare.h"
 #include "hostapi.h"
 #include "log.h"
 #include "videodecoder.h"
@@ -66,6 +67,11 @@ void Connection::retire(bool tellHost) {
     m_dropped.stop();
     m_soundWatch.stop();
     m_output.reset();
+    if (m_clipboard) {
+        m_share->remove(m_clipboard);
+        m_clipboard->deleteLater();
+        m_clipboard = nullptr;
+    }
     // Starting over, the host isn't told: the next offer takes the session's
     // place, and the screen made for it with its windows. The id stays, for
     // the goodbye should no session come of it.
@@ -99,6 +105,11 @@ void Connection::open() {
     connect(rtc, &RtcSession::hostMessage, this, &Connection::hostMessage);
     connect(rtc, &RtcSession::note, this, &Connection::say);
     connect(rtc, &RtcSession::soundCame, this, &Connection::playSound);
+    connect(rtc, &RtcSession::clipboardOpened, this, &Connection::openClipboard);
+    connect(rtc, &RtcSession::clipboardMessage, this, [this](const QByteArray &data, bool text) {
+        if (m_clipboard)
+            m_clipboard->arrived(data, text);
+    });
     connect(rtc, &RtcSession::stateChanged, this, [this](RtcSession::State state) {
         say(QStringLiteral("Connection %1").arg(QString::fromLatin1(QMetaEnum::fromType<RtcSession::State>().valueToKey(int(state))).toLower()));
         switch (state) {
@@ -167,6 +178,7 @@ void Connection::open() {
                          }
                          m_sessionId = reply.body.value("sessionID").toString();
                          m_hasSound = reply.body.value("sound").toBool();
+                         m_hasClipboard = reply.body.value("clipboard").toBool();
                          emit soundChanged();
                          say(QStringLiteral("The host answered in %1 ms with %2")
                                  .arg(now() - asked)
@@ -263,6 +275,14 @@ bool Connection::sendInput(const QByteArray &message) {
 void Connection::sendKeysHere() {
     if (m_rtc)
         m_rtc->sendText(QStringLiteral("{\"type\":\"keys\"}"));
+}
+
+void Connection::openClipboard() {
+    if (!m_share || !m_hasClipboard || !m_rtc || m_clipboard)
+        return;
+    m_clipboard = new ClipboardChannel(
+        m_host.host(), [rtc = m_rtc.get()](const QByteArray &data, bool text) { rtc->sendClipboard(data, text); }, this);
+    m_share->add(m_clipboard);
 }
 
 void Connection::setSoundHere(bool here) {

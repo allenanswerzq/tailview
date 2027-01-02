@@ -98,6 +98,14 @@ Caps + M leaves the sound to the computer itself, for as long as you watch, and 
 
 Both sides need PipeWire, which Omarchy and most desktops have. A host started with `--no-sound` keeps its sound to itself.
 
+### Clipboard
+
+What is copied on either computer can be pasted on the other, for as long as you watch: text, its formatting as HTML, and pictures such as screenshots. The newest copy counts, whoever made it. What is on this computer's clipboard when you open Tailview counts as copied then, so you can copy something here, open the other computer, and paste it there. What came from the other computer can still be pasted after you close the window.
+
+A password that its program marks as one, as KeePassXC does, goes along marked, so a clipboard history can leave it out. It leaves the other computer's clipboard when its program takes it off this one's, and when you stop watching. While the host is locked, what is on its clipboard stays there.
+
+Copied files don't go along, and neither does anything larger than 32 MB. Both desktops have to let programs at the clipboard in the background (`ext-data-control`), as Hyprland, Sway, and KDE Plasma do and GNOME doesn't. A host started with `--no-clipboard` keeps its clipboard to itself.
+
 ## Watch an Android device
 
 Android phones and tablets that are online on your tailnet are in the list as well. Tailview reaches them with Android's own remote access for developers, wireless debugging, so the device needs nothing but Tailscale and that setting, and this computer needs the `adb` command (`android-tools` on Arch). Android 11 or later has wireless debugging.
@@ -122,6 +130,8 @@ From then on the device knows this computer, and a pick in the list is enough wh
 | Forward button | Recent apps |
 | Keys | A keyboard plugged into the device, with the layout set there |
 | Any click or key while its screen is asleep | Wakes it |
+
+Text copied on either can be pasted on the other. The device gets what was copied here when you use its window, since Android shows on its screen what is put on its clipboard.
 
 ## When the picture stops
 
@@ -158,6 +168,8 @@ On the host, the screen goes from the compositor to the network without the CPU 
 
 Hyprland paints a window with a `no_screen_share` rule, as desktops give password managers, black in every copy of the screen, and the viewer's picture is one. So that whoever watches can use such a window, the host lifts the rule for the windows on a screen while someone watches it, and gives it back when the window leaves that screen, the viewer leaves, or the host stops. It lists what it lifted in Hyprland's own folder, so if the host dies, the next one gives the rule back.
 
+What is copied goes on a data channel of its own. Each side says when something is copied there, with an id and how long ago, and the other one asks for it if what it has is older. A clip goes in pieces of 16 KB, a few at a time: as soon as they take 10 ms longer than the quickest one, fewer go at once, so a large picture never fills the connection and the keys don't wait behind it. What Tailview puts on a clipboard carries its id (`application/x-tailview-clip`), which every Tailview knows it by, so nothing goes around in circles with several windows open or computers that watch each other. On Wayland, what a program copied goes when that program does; so a viewer that closes leaves what it had put there to `tailview-clipboard`, a small program that ends with the next copy.
+
 The host's speaker is a PipeWire stream that takes sound, which the host makes when the first viewer wants it and sets as the desktop's configured default, since a speaker made with a high priority loses to one the user picked once. The setting it had is put back after. Should the host die, its speaker is gone, and WirePlumber turns to the one it knows from before. The sound goes as Opus at 128 kbit/s, ten milliseconds to a packet, and each packet carries the one before it as well (RFC 2198), so a single lost packet is never missed. While nothing plays, nothing is sent.
 
 A screen of the viewer's own is a headless output Hyprland makes on the host's request socket, `TAILVIEW-1` and up, with a monitor rule set first so it starts at the viewer's size, scale, and refresh rate. Its size is the nearest Hyprland can make, no larger than the window: a whole number of logical pixels at a scale in 120ths, and even pixels for the encoder, within the largest picture the GPU's encoder says it takes. The host's own monitors are the ones the kernel lists as connectors; their settings are saved inside Hyprland while they mirror the screen, so a host that dies still leaves them to the next one to give back. Hyprland applies a monitor's settings on its next frame, so the host waits for each change to show in Hyprland's monitor list, and gives the monitors their settings back before the screen goes: a screen that goes while every other monitor mirrors it leaves Hyprland with no monitor in use, and focusing a window then, as Omarchy does when a monitor goes, crashes Hyprland. Windows are carried by their addresses, which stay the same while Omarchy renumbers workspaces by monitor. A viewer that drops out and reconnects finds its screen, and the windows on it, for as long as the host waits for a dropped viewer.
@@ -168,7 +180,7 @@ The viewer plays each packet of sound as late as the latest ones of the last ten
 
 The viewer hands each decoded frame to the compositor where it lies in the GPU's memory, on a surface of its own over the window (a subsurface with a linux-dmabuf buffer, a viewport for its size, and color-representation for its colors). The window then draws only the list and the notices, on the CPU, and never loads OpenGL, which would keep some 100 MB of buffers and shaders. The notices over the picture are small windows over that surface. A compositor that doesn't take the frames, or a GPU that doesn't decode both H.264 and H.265, gets a window drawn with OpenGL, which draws the frames from the same place. Setting `QSG_RHI_BACKEND=opengl` asks for that too.
 
-Tailview is three programs, so each process loads only the libraries it needs. `tailview` is the viewer, and becomes one of the others when asked: `tailview-host`, which answers viewers and has neither a window nor a codec, and `tailview-screen`, which copies and encodes one screen and has no network. Those two are in `libexec/tailview`. The host keeps the `tailview-screen` it came with open, so an update while it runs doesn't mix versions.
+Tailview is four programs, so each process loads only the libraries it needs. `tailview` is the viewer, and becomes one of the next two when asked: `tailview-host`, which answers viewers and has neither a window nor a codec, and `tailview-screen`, which copies and encodes one screen and has no network. `tailview-clipboard` keeps what was copied once the viewer is closed. Those three are in `libexec/tailview`. The host keeps the `tailview-screen` it came with open, so an update while it runs doesn't mix versions.
 
 They give memory back. Under the picture the viewer's window is black, and the memory Qt keeps for that is emptied once the compositor has copied it; it reads as the same black. When a session ends, the viewer closes its decoder. And three seconds after a program or a session starts, or a session ends, what glibc would keep for the next time goes back to the system, and so does the code of the program and its libraries: most of it ran once, such as the compiler in a graphics driver, and what runs again comes back from the system's file cache. Code a driver wrote to itself stays. Threads share two heaps, where glibc would give each its own, and large blocks stay off them, so a decoder that is replaced leaves no holes.
 
@@ -212,7 +224,7 @@ The last line puts Tailview in the app launcher for your user.
 
 ## Limits
 
-- No clipboard or file transfer, for computers and Android devices alike, and no sound from Android devices.
+- No file transfer, for computers and Android devices alike. Android devices share copied text only, and no sound.
 - Sound goes one way: the microphone here doesn't reach the computer you watch.
 - The viewer is this app only; there is no browser or phone viewer.
 - Computers have to run Linux. Sharing also needs a wlroots desktop such as Hyprland and a GPU that encodes through VA-API or Vulkan, so a GNOME or KDE computer can watch but can't share.

@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "backend.h"
+#include "clipboardshare.h"
 #include "heap.h"
 #include "log.h"
 #include "probe.h"
@@ -81,6 +82,7 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend;
+    backend.shareClipboard(ClipboardShare::ofDesktop());
     WindowFit windowFit;
     qmlRegisterType<RemoteInput>("Tailview", 1, 0, "RemoteInput");
     qmlRegisterType<RemotePicture>("Tailview", 1, 0, "RemotePicture");

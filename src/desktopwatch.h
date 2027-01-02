@@ -24,6 +24,10 @@ public:
     void start(int everyMs = 1000);
     DesktopState state(const QString &display) const;
 
+signals:
+    // The session locked, or isn't any more, or that can't be told.
+    void lockedChanged(bool locked);
+
 private:
     void poll();
     void setLocked(int locked, const char *how);

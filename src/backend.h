@@ -12,11 +12,14 @@
 #include <QTimer>
 #include <QVariantMap>
 
+#include <memory>
+
 #include "hostapi.h"
 #include "hostmodel.h"
 #include "phonefinder.h"
 #include "session.h"
 
+class ClipboardShare;
 class PhoneSession;
 class QNetworkAccessManager;
 class RemotePicture;
@@ -54,6 +57,9 @@ public:
     // tailscale command, which finds nothing when empty.
     Backend(const QString &settingsFile, const QString &tailscale, QObject *parent = nullptr);
     ~Backend() override;
+
+    // Shares this desktop's clipboard with whatever is watched.
+    void shareClipboard(std::unique_ptr<ClipboardShare> share);
 
     HostModel *hosts() { return &m_model; }
     bool searching() const { return m_searching; }
@@ -156,6 +162,8 @@ private:
     QString m_tailscale;
     QNetworkAccessManager *m_network;
     VideoDecoder *m_decoder;
+    // The sessions use it, and go first.
+    std::unique_ptr<ClipboardShare> m_share;
     Session *m_computer;
     PhoneSession *m_phone;
     // The one of the two that watches, or did last.

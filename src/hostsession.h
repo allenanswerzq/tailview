@@ -32,6 +32,9 @@ class PeerConnection;
 class Track;
 } // namespace rtc
 
+class ClipboardChannel;
+class ClipboardShare;
+
 // "H265" and "H264", for each codec the offer's video can take, in its order.
 QStringList offeredCodecs(const QString &sdp);
 // The codec to send: the one the viewer insists on, else the one it would
@@ -99,6 +102,9 @@ public:
     // session is there.
     using SendSound = std::function<void(const std::vector<uint8_t> &payload, uint32_t timestamp)>;
     SendSound soundSender() const;
+    // This computer's clipboard, where it shares it. Before answer(); it has to
+    // outlive the session.
+    void shareClipboard(ClipboardShare *share) { m_share = share; }
     // The computer that watches, by its address.
     QString peer() const { return m_peer; }
     void setPeer(const QString &peer) { m_peer = peer; }
@@ -140,6 +146,7 @@ private:
     void connectionState(int state);
     void channelArrived(const std::shared_ptr<rtc::DataChannel> &channel);
     void textArrived(const QString &text);
+    void openClipboard(const std::shared_ptr<rtc::DataChannel> &channel);
     void inputArrived(const protocol::InputEvent &event, int64_t arrivedUs);
     void hand(const protocol::InputEvent &event, int64_t arrivedUs);
     void videoOpened();
@@ -161,6 +168,8 @@ private:
     std::shared_ptr<rtc::Track> m_sound;
     std::shared_ptr<rtc::DataChannel> m_inputChannel;
     std::vector<std::shared_ptr<rtc::DataChannel>> m_channels;
+    ClipboardShare *m_share = nullptr;
+    ClipboardChannel *m_clipboard = nullptr;
     Answered m_answered;
     QTimer m_gatherLimit;
     QTimer m_connectLimit;

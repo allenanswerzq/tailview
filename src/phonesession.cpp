@@ -9,6 +9,7 @@
 
 #include "errands.h"
 #include "log.h"
+#include "phoneclipboard.h"
 #include "videodecoder.h"
 
 namespace {
@@ -60,6 +61,11 @@ void PhoneSession::introduce(const QString &code, bool keepOpen) {
 
 void PhoneSession::retire(bool tellHost) {
     m_finder.cancel();
+    if (m_clipboard) {
+        m_share->remove(m_clipboard);
+        m_clipboard->deleteLater();
+        m_clipboard = nullptr;
+    }
     errands::letGo(m_errands);
     m_video = nullptr;
     m_control = nullptr;
@@ -192,6 +198,7 @@ void PhoneSession::startServer() {
     options.fps = m_options.fps;
     options.maxSize = std::max(m_options.maxSize.width(), m_options.maxSize.height());
     options.screen = m_options.screen;
+    options.clipboard = m_share != nullptr;
     m_screenAsked = m_options.screen;
     auto *server = new adb::Stream(m_serial, "shell:" + scrcpy::serverCommand(options), m_errands);
     connect(server, &adb::Stream::opened, m_errands, [this] { openVideo(); });
@@ -262,9 +269,24 @@ void PhoneSession::openControl() {
     connect(m_control, &adb::Stream::opened, m_errands, [this] {
         m_control->write(m_input.start());
         openEcho();
+        if (!m_share || m_clipboard)
+            return;
+        m_clipboard = new PhoneClipboard(
+            m_host.host(),
+            [this](const QByteArray &message) {
+                if (m_control)
+                    m_control->write(message);
+            },
+            this);
+        m_clipboard->setInUse(m_typing);
+        m_share->add(m_clipboard);
     });
     // The server tells of the clipboard and the keyboard's lights.
-    connect(m_control, &adb::Stream::arrived, m_errands, [this] { m_control->readAll(); });
+    connect(m_control, &adb::Stream::arrived, m_errands, [this] {
+        const QByteArray said = m_control->readAll();
+        if (m_clipboard)
+            m_clipboard->arrived(said);
+    });
 }
 
 void PhoneSession::openEcho() {
@@ -339,6 +361,13 @@ bool PhoneSession::sendInput(const QByteArray &message) {
     if (const QByteArray out = m_input.translate(*event, m_videoSize); !out.isEmpty())
         m_control->write(out);
     return true;
+}
+
+void PhoneSession::setTyping(bool typing) {
+    Session::setTyping(typing);
+    m_typing = typing;
+    if (m_clipboard)
+        m_clipboard->setInUse(typing);
 }
 
 void PhoneSession::requestKeyframe() {
