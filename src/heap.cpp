@@ -7,9 +7,45 @@
 #include <cstdio>
 #include <cstring>
 
+#include <fcntl.h>
+#include <link.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+namespace {
+
+// Lets go of a part of a file that is mapped here, as long as it is all as the
+// file has it. Some libraries write to their own code.
+void giveBackFile(uintptr_t start, size_t size, int pagemap) {
+    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE));
+    const uintptr_t from = start & ~(page - 1);
+    const uintptr_t to = (start + size + page - 1) & ~(page - 1);
+    std::vector<uint64_t> pages((to - from) / page);
+    const ssize_t bytes = ssize_t(pages.size() * sizeof(uint64_t));
+    if (pread(pagemap, pages.data(), size_t(bytes), off_t(from / page * sizeof(uint64_t))) != bytes)
+        return;
+    // Bit 63 says a page is here, 62 that it is in swap, and 61 that it is the
+    // file's.
+    for (const uint64_t one : pages)
+        if (one >> 62 & 1 || (one >> 63 & 1 && !(one >> 61 & 1)))
+            return;
+    madvise(reinterpret_cast<void *>(from), to - from, MADV_DONTNEED);
+}
+
+// How many libraries the process has loaded so far.
+unsigned long long libraries() {
+    unsigned long long count = 0;
+    dl_iterate_phdr(
+        [](dl_phdr_info *object, size_t, void *data) {
+            *static_cast<unsigned long long *>(data) = object->dlpi_adds;
+            return 1;
+        },
+        &count);
+    return count;
+}
+
+} // namespace
 
 namespace heap {
 
@@ -23,11 +59,32 @@ void share() {
 }
 
 void giveBackSoon(QObject *context) {
-    QTimer::singleShot(1000, context, giveBack);
+    QTimer::singleShot(3000, context, [context, before = libraries()] {
+        // One that just came may still be writing to its own code.
+        if (libraries() != before)
+            giveBackSoon(context);
+        else
+            giveBack();
+    });
 }
 
 void giveBack() {
     malloc_trim(0);
+    const int pagemap = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pagemap < 0)
+        return;
+    // No library comes or goes while it lists them.
+    dl_iterate_phdr(
+        [](dl_phdr_info *object, size_t, void *data) {
+            for (int i = 0; i < object->dlpi_phnum; ++i) {
+                const ElfW(Phdr) &part = object->dlpi_phdr[i];
+                if (part.p_type == PT_LOAD && !(part.p_flags & PF_W))
+                    giveBackFile(object->dlpi_addr + part.p_vaddr, part.p_memsz, *static_cast<int *>(data));
+            }
+            return 0;
+        },
+        const_cast<int *>(&pagemap));
+    ::close(pagemap);
 }
 
 size_t used() {

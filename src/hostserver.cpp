@@ -485,6 +485,7 @@ void HostServer::startSession(QTcpSocket *socket, const QJsonObject &offer, cons
     });
     connect(session, &HostSession::screenWanted, this,
             [this, session](const ScreenSpec &wanted) { resizeScreen(session, wanted); });
+    heap::giveBackSoon(this);
     emit sessionsChanged(sessionCount());
     if (screen.isEmpty())
         emit note(QStringLiteral("[%1] %2 watches %3 (%4, %5 fps)")
@@ -699,3 +700,5 @@ bool HostServer::pointerSeen(const QPointF &pointer, const QHash<QString, QRectF
     }
     return sure;
 }
+
+#include "moc_hostserver.cpp"

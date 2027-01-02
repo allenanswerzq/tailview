@@ -212,3 +212,5 @@ void Theme::reload() {
         emit changed();
     }
 }
+
+#include "moc_theme.cpp"

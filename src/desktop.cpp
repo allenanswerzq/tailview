@@ -481,3 +481,5 @@ std::unique_ptr<InputSink> Desktop::createInput(const QString &display) {
     wl_display_flush(d->display);
     return std::make_unique<VirtualInput>(d->display, pointer, keyboard, keymap);
 }
+
+#include "moc_desktop.cpp"

@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include <drm_fourcc.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -42,6 +43,7 @@
 #include "backend.h"
 #include "connection.h"
 #include "coveredwindows.h"
+#include "gpubuffer.h"
 #include "heap.h"
 #include "hostserver.h"
 #include "hostsession.h"
@@ -3891,6 +3893,39 @@ echo '{"Peer": {"a": {"DNSName": "phone.tail.ts.net.", "OS": "android", "Online"
                 QFAIL(qPrintable(QStringLiteral("byte %1 changed").arg(at)));
         munmap(old, kSize);
         munmap(table, kSize);
+    }
+
+    // Some drivers write to their own code. What they wrote has to outlast the
+    // program giving its code back.
+    void givenBackCodeKeepsWhatWasWrittenToIt() {
+        alignas(4096) static const volatile char code[4096] = {1};
+        void *page = const_cast<char *>(code);
+        QCOMPARE(mprotect(page, sizeof code, PROT_READ | PROT_WRITE), 0);
+        *static_cast<volatile char *>(page) = 2;
+        QCOMPARE(mprotect(page, sizeof code, PROT_READ), 0);
+        heap::giveBack();
+        QCOMPARE(int(code[0]), 2);
+    }
+
+    void aBufferTakesSmallerPictures() {
+        ScreenBuffer made;
+        made.fd = memfd_create("picture", MFD_CLOEXEC);
+        made.format = DRM_FORMAT_XRGB8888;
+        made.modifier = DRM_FORMAT_MOD_LINEAR;
+        made.stride = 2560 * 4;
+        made.size = QSize(2560, 1600);
+        QCOMPARE(ftruncate(made.fd, off_t(made.stride) * 1600), 0);
+        GpuBuffer buffer(made);
+        QVERIFY(buffer.refit(DRM_FORMAT_XRGB8888, QSize(1920, 1200)));
+        QCOMPARE(buffer.screen().size, QSize(1920, 1200));
+        QCOMPARE(buffer.screen().stride, 2560U * 4);
+        QVERIFY(buffer.refit(DRM_FORMAT_XRGB8888, QSize(2560, 1600)));
+        // Too wide, too tall, mostly unused, and in other colors.
+        QVERIFY(!buffer.refit(DRM_FORMAT_XRGB8888, QSize(2562, 1200)));
+        QVERIFY(!buffer.refit(DRM_FORMAT_XRGB8888, QSize(1920, 1602)));
+        QVERIFY(!buffer.refit(DRM_FORMAT_XRGB8888, QSize(1280, 800)));
+        QVERIFY(!buffer.refit(DRM_FORMAT_XBGR8888, QSize(2560, 1600)));
+        QCOMPARE(buffer.screen().size, QSize(2560, 1600));
     }
 };
 

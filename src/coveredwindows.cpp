@@ -248,3 +248,5 @@ void CoveredWindows::record() const {
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
         file.write(QJsonDocument(windows).toJson(QJsonDocument::Compact));
 }
+
+#include "moc_coveredwindows.cpp"

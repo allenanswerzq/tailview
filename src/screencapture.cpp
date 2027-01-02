@@ -9,8 +9,6 @@
 #include <thread>
 #include <vector>
 
-#include <fcntl.h>
-#include <gbm.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -18,7 +16,7 @@
 
 #include <drm_fourcc.h>
 
-#include "gpubuffer.h"
+#include "buffermaker.h"
 #include "heap.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "log.h"
@@ -37,9 +35,11 @@ constexpr int kSlots = 3;
 // How much more memory the process may take on while it encodes before another
 // encoder takes over, and after how many pictures to look: first once the
 // encoder has all it starts with, then every minute or so.
-constexpr size_t kGrowth = 16 * 1024 * 1024;
+constexpr size_t kGrowth = 8 * 1024 * 1024;
 constexpr int kSettled = 300;
 constexpr int kLook = 2000;
+// How long after an encoder opened it has all it takes.
+constexpr int64_t kOpenedUs = 3'000'000;
 // A copy that keeps failing means the screen is gone, or can't be copied.
 constexpr int kMaxFailures = 50;
 
@@ -74,8 +74,6 @@ struct ScreenSource::Private {
     std::vector<std::unique_ptr<Output>> outputs;
     Output *target = nullptr;
 
-    int drmFd = -1;
-    gbm_device *gbm = nullptr;
     std::vector<Slot> buffers;
     uint32_t slotFormat = 0;
     QSize slotSize;
@@ -116,6 +114,8 @@ struct ScreenSource::Private {
     int64_t dueUs = 0;
     int64_t encodeUs = 0;
     int64_t retryAtUs = 0;
+    // When to give back what only opening the encoder took; 0 for not.
+    int64_t tidyAtUs = 0;
     int failures = 0;
 
     // Registry.
@@ -225,22 +225,34 @@ struct ScreenSource::Private {
         slotSize = {};
     }
 
+    // The buffers there are, where they have room for a picture like that.
+    std::vector<GpuBuffer> refitted(uint32_t format, QSize size) {
+        std::vector<GpuBuffer> memory;
+        for (Slot &slot : buffers)
+            if (slot.memory.refit(format, size))
+                memory.push_back(std::move(slot.memory));
+        return memory;
+    }
+
     bool makeSlots(uint32_t format, QSize size) {
         if (!buffers.empty() && slotFormat == format && slotSize == size)
             return true;
+        std::vector<GpuBuffer> memory = refitted(format, size);
         freeSlots();
-        // Laid out in a way both the desktop and the encoder know.
-        const std::vector<uint64_t> &desktops = layouts[format];
-        std::vector<uint64_t> shared;
-        for (const uint64_t layout : gpus.first().layouts.value(format))
-            if (std::find(desktops.begin(), desktops.end(), layout) != desktops.end())
-                shared.push_back(layout);
-        for (int i = 0; i < kSlots; ++i) {
+        if (memory.empty()) {
+            // Laid out in a way both the desktop and the encoder know.
+            const std::vector<uint64_t> &desktops = layouts[format];
+            std::vector<uint64_t> shared;
+            for (const uint64_t layout : gpus.first().layouts.value(format))
+                if (std::find(desktops.begin(), desktops.end(), layout) != desktops.end())
+                    shared.push_back(layout);
+            memory = buffermaker::make(gpus.first().buffers, format, size, shared, kSlots);
+        }
+        if (memory.empty())
+            return false;
+        for (GpuBuffer &one : memory) {
             Slot slot;
-            if (!slot.memory.make(gbm, format, size, shared)) {
-                freeSlots();
-                return false;
-            }
+            slot.memory = std::move(one);
             const ScreenBuffer &screen = slot.memory.screen();
             zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf);
             zwp_linux_buffer_params_v1_add(params, screen.fd, 0, screen.offset, screen.stride,
@@ -252,25 +264,6 @@ struct ScreenSource::Private {
         slotFormat = format;
         slotSize = size;
         return true;
-    }
-
-    // The memory of the GPU in use, for the desktop to copy the screen into.
-    bool openMemory() {
-        closeMemory();
-        drmFd = ::open(gpus.first().buffers.toUtf8().constData(), O_RDWR | O_CLOEXEC);
-        if (drmFd >= 0)
-            gbm = gbm_create_device(drmFd);
-        return gbm != nullptr;
-    }
-
-    void closeMemory() {
-        freeSlots();
-        if (gbm)
-            gbm_device_destroy(gbm);
-        gbm = nullptr;
-        if (drmFd >= 0)
-            ::close(drmFd);
-        drmFd = -1;
     }
 
     VideoEncoder::Settings settings() const {
@@ -321,6 +314,7 @@ struct ScreenSource::Private {
         if (spare->isOpen()) {
             std::swap(encoder, spare);
             keyframe = true;
+            tidyAtUs = nowUs() + kOpenedUs;
         }
         // Closing a GPU takes a few pictures' time as well.
         prepared = false;
@@ -342,7 +336,8 @@ struct ScreenSource::Private {
         dropSpare();
         const QString left = gpus.takeFirst().describe();
         dropFrame();
-        if (gpus.isEmpty() || !openMemory()) {
+        freeSlots();
+        if (gpus.isEmpty()) {
             fail(why);
             return;
         }
@@ -415,6 +410,7 @@ struct ScreenSource::Private {
             encoderFormat = picture.format;
             encoderFlipped = flipped;
             keyframe = true;
+            tidyAtUs = now + kOpenedUs;
         }
         const bool key = keyframe.exchange(false);
         bool wasKey = false;
@@ -439,6 +435,13 @@ struct ScreenSource::Private {
         pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {wake, POLLIN, 0}};
         while (!stopping) {
             const int64_t now = nowUs();
+            if (tidyAtUs && now >= tidyAtUs) {
+                // Once no other thread has a driver to open or close.
+                const bool busy = preparing.joinable() && !prepared;
+                tidyAtUs = busy ? now + kOpenedUs : 0;
+                if (!busy)
+                    heap::giveBack();
+            }
             const int64_t due = std::max(dueUs, retryAtUs);
             if (!frame && (now >= due || lastFrameUs == 0))
                 capture();
@@ -449,7 +452,10 @@ struct ScreenSource::Private {
                 fail(QStringLiteral("The desktop went away."));
                 break;
             }
-            const int timeout = frame ? -1 : int(std::max<int64_t>(0, (due - nowUs()) / 1000 + 1));
+            int64_t until = frame ? INT64_MAX : due;
+            if (tidyAtUs)
+                until = std::min(until, tidyAtUs);
+            const int timeout = until == INT64_MAX ? -1 : int(std::max<int64_t>(0, (until - nowUs()) / 1000 + 1));
             fds[0].revents = fds[1].revents = 0;
             const int ready = poll(fds, 2, timeout);
             if (ready > 0 && (fds[0].revents & POLLIN)) {
@@ -483,7 +489,7 @@ struct ScreenSource::Private {
         dropSpare();
         encoder->close();
         dropFrame();
-        closeMemory();
+        freeSlots();
         if (screencopy)
             zwlr_screencopy_manager_v1_destroy(screencopy);
         if (dmabuf)
@@ -550,8 +556,6 @@ bool ScreenSource::start(Sink sink, QString *error) {
         return fail(QStringLiteral("There is no display named %1 here.").arg(d->request.display));
     if (d->gpus.isEmpty())
         return fail(QStringLiteral("No GPU here encodes video that way."));
-    if (!d->openMemory())
-        return fail(QStringLiteral("Can't open the GPU at %1.").arg(d->gpus.first().buffers));
     d->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     d->thread = std::thread([this] { d->run(); });
     return true;

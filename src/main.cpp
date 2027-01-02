@@ -16,14 +16,12 @@
 #include <cstring>
 
 #include "backend.h"
-#include "encodinggpu.h"
 #include "heap.h"
-#include "host.h"
 #include "log.h"
 #include "probe.h"
+#include "programs.h"
 #include "remoteinput.h"
 #include "remotepicture.h"
-#include "screenprocess.h"
 #include "theme.h"
 #include "windowfit.h"
 #include "translator.h"
@@ -31,27 +29,11 @@
 int main(int argc, char *argv[]) {
     heap::share();
     const char *command = argc > 1 ? argv[1] : "";
-    // The host has no window: no GUI at all, so it runs as a service.
-    if (!std::strcmp(command, "host")) {
-        QCoreApplication app(argc, argv);
-        app.setApplicationName("tailview");
-        app.setApplicationVersion(TAILVIEW_VERSION);
-        QStringList arguments = app.arguments();
-        arguments.removeAt(1);
-        return runHost(arguments);
-    }
-    if (!std::strcmp(command, "gpus")) {
-        QCoreApplication app(argc, argv);
-        app.setApplicationName("tailview");
-        app.setApplicationVersion(TAILVIEW_VERSION);
-        QStringList arguments = app.arguments();
-        arguments.removeAt(1);
-        return runGpus(arguments);
-    }
-    if (!std::strcmp(command, "screen")) {
-        QCoreApplication app(argc, argv);
-        return runScreen();
-    }
+    // The host has no window, and a program of its own without the means for one.
+    if (!std::strcmp(command, "host"))
+        return programs::becomeHost(argv);
+    if (!std::strcmp(command, "gpus"))
+        return programs::becomeScreen(argv);
 
     // A command in the terminal needs no display: start Qt without one.
     const bool probe = std::strcmp(command, "probe") == 0;
@@ -112,6 +94,7 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    heap::giveBackSoon(&app);
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

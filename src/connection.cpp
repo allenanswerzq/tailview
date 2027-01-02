@@ -358,3 +358,5 @@ void Connection::awaitPicture(const LinkWatch::Beat &beat) {
         askForKeyframe(QStringLiteral("the host sent %1 pictures and none showed yet").arg(beat.frames));
     }
 }
+
+#include "moc_connection.cpp"

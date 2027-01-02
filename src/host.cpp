@@ -20,6 +20,7 @@
 #include "desktop.h"
 #include "desktopwatch.h"
 #include "encodinggpu.h"
+#include "heap.h"
 #include "hostserver.h"
 #include "hyprland.h"
 #include "kernelkeyboard.h"
@@ -267,6 +268,7 @@ int runHost(const QStringList &arguments) {
                           say(QStringLiteral("Encoding %1 on %2.")
                                   .arg(codecs.join(QStringLiteral(" and ")), found.first().describe()));
                           server->setCodecs(codecs, found.first().limits);
+                          heap::giveBackSoon(server.get());
                       });
     QString noKeyboard;
     if (!KernelKeyboard::available(&noKeyboard))

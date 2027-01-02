@@ -389,3 +389,5 @@ std::shared_ptr<SoundReceiver> RtcSession::sound() const {
 QString RtcSession::path() const {
     return m_pc ? rtcwords::path(*m_pc) : QString();
 }
+
+#include "moc_rtcsession.cpp"

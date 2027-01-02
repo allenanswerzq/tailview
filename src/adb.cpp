@@ -190,3 +190,5 @@ void disconnectSoon(const QString &serial) {
 }
 
 } // namespace adb
+
+#include "moc_adb.cpp"

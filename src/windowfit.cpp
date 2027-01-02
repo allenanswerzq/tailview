@@ -132,3 +132,5 @@ void WindowFit::answered() {
     if (m_again)
         ask();
 }
+
+#include "moc_windowfit.cpp"

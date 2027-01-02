@@ -513,3 +513,5 @@ QSGNode *RemotePicture::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
     setWay(way);
     return old;
 }
+
+#include "moc_remotepicture.cpp"

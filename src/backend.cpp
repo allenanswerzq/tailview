@@ -83,6 +83,7 @@ void Backend::follow(Session *session) {
             m_lastStatsMs = -1;
             m_statsTimer.start();
             updateStats();
+            heap::giveBackSoon(this);
         } else if (state != Session::State::Streaming) {
             m_statsTimer.stop();
         }
@@ -575,3 +576,5 @@ void Backend::updateStats() {
     m_summaryDropped = decoded.dropped;
     m_summaryFailed = decoded.failed;
 }
+
+#include "moc_backend.cpp"

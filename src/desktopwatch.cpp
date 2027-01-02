@@ -167,3 +167,5 @@ void DesktopWatch::askLogind() {
         setLocked(reply.value().variant().toBool() ? 1 : 0, "logind");
     });
 }
+
+#include "moc_desktopwatch.cpp"

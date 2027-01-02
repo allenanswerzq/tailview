@@ -605,3 +605,5 @@ void VirtualScreens::reapply() {
         });
     });
 }
+
+#include "moc_virtualscreens.cpp"

@@ -300,3 +300,5 @@ void VideoDecoder::present(AVFrame *decoded) {
             Qt::QueuedConnection);
     }
 }
+
+#include "moc_videodecoder.cpp"

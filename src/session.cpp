@@ -285,3 +285,5 @@ void Session::watchLink() {
         }
     }
 }
+
+#include "moc_session.cpp"

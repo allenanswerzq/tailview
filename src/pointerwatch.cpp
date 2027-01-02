@@ -96,3 +96,5 @@ void PointerWatch::look() {
         });
     });
 }
+
+#include "moc_pointerwatch.cpp"

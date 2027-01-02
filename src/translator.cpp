@@ -161,3 +161,5 @@ void Translator::reload() {
     QGuiApplication::setLayoutDirection(locale.textDirection());
     emit changed();
 }
+
+#include "moc_translator.cpp"

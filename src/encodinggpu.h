@@ -53,6 +53,3 @@ struct EncodingGpu {
     // asleep takes seconds to wake. It stops looking when context goes.
     static void find(const QStringList &renderNodes, QObject *context, Found done);
 };
-
-// tailview gpus: that process. Prints what it found as JSON.
-int runGpus(const QStringList &arguments);

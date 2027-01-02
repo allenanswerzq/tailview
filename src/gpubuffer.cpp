@@ -45,3 +45,16 @@ bool GpuBuffer::make(gbm_device *gpu, uint32_t format, QSize size, const std::ve
     m_screen.size = size;
     return m_screen.fd >= 0;
 }
+
+bool GpuBuffer::refit(uint32_t format, QSize size) {
+    const auto pixels = [](QSize of) { return int64_t(of.width()) * of.height(); };
+    if (m_screen.fd < 0 || m_screen.format != format || m_screen.modifier != DRM_FORMAT_MOD_LINEAR)
+        return false;
+    const int64_t bytes = lseek(m_screen.fd, 0, SEEK_END);
+    // Every format a screen comes in takes four bytes a pixel.
+    if (int64_t(size.width()) * 4 > m_screen.stride
+        || m_screen.offset + int64_t(m_screen.stride) * size.height() > bytes || pixels(size) * 4 * 2 < bytes)
+        return false;
+    m_screen.size = size;
+    return true;
+}

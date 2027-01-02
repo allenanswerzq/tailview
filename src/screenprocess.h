@@ -26,6 +26,3 @@ private:
     struct Private;
     std::unique_ptr<Private> d;
 };
-
-// tailview screen: that process. Only a host can run it.
-int runScreen();

@@ -150,3 +150,5 @@ void Hyprland::finish(bool ok) {
     m_answering = false;
     next();
 }
+
+#include "moc_hyprland.cpp"

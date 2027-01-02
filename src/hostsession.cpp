@@ -654,3 +654,5 @@ void HostSession::summarize() {
     m_pings = 0;
     m_pointerTold = 0;
 }
+
+#include "moc_hostsession.cpp"

@@ -358,3 +358,5 @@ void PhoneSession::sendScreen() {
     m_screenAsked = m_options.screen;
     m_screenAskedMs = now();
 }
+
+#include "moc_phonesession.cpp"

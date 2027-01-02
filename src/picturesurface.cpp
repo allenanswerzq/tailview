@@ -414,3 +414,5 @@ void PictureSurface::hide() {
     m_buffers.clear();
     av_buffer_unref(&m_pool);
 }
+
+#include "moc_picturesurface.cpp"

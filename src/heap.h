@@ -16,10 +16,13 @@ namespace heap {
 // threads, and every one keeps what was once needed in it. Large blocks stay
 // off them.
 void share();
-// A session ended. Once it has let go of its memory, in a moment, what is free
-// goes back to the system: glibc would keep it for the next one.
+// Something big is done: the program or a session started, or one ended. Once
+// that has settled, what is free goes back to the system, where glibc would
+// keep it for the next time, and so does the program's and its libraries' code.
+// Most of that ran once, a shader compiler's say, and what runs again the
+// system has at hand.
 void giveBackSoon(QObject *context);
-// The same, at once.
+// The same, at once. Only while nothing loads a library.
 void giveBack();
 // How much memory of its own the process has in use, in bytes, its libraries'
 // included; 0 when the system doesn't say.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.18 LANGUAGES C CXX)
+project(tailview VERSION 0.1.19 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -132,10 +132,10 @@ file(DOWNLOAD
   EXPECTED_HASH SHA256=24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56
   TLS_VERIFY ON)
 
-# Everything but main.cpp, shared by the app and the tests, so each source
-# compiles once and a new file in src/ needs no line here.
+# Everything but the three programs' mains, shared by them and the tests, so
+# each source compiles once and a new file in src/ needs no line here.
 file(GLOB tailview_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
-list(REMOVE_ITEM tailview_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+list(FILTER tailview_sources EXCLUDE REGEX "/(main|hostmain|screenmain)\\.cpp$")
 add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources} ${shader})
 target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
 target_link_libraries(tailview_core PUBLIC
@@ -146,13 +146,22 @@ target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wex
 target_compile_definitions(tailview_core PUBLIC
   TAILVIEW_VERSION="${PROJECT_VERSION}" SCRCPY_VERSION="${SCRCPY_VERSION}")
 
+# Three programs (src/programs.h), each with what it takes of that and with the
+# libraries those parts need. A source brings in its own class's moc code, at
+# its end, and not everyone's.
+add_link_options(-Wl,--as-needed)
 add_executable(tailview src/main.cpp src/resources.qrc)
-target_link_libraries(tailview PRIVATE tailview_core)
+add_executable(tailview-host src/hostmain.cpp)
+add_executable(tailview-screen src/screenmain.cpp)
+foreach(program tailview tailview-host tailview-screen)
+  target_link_libraries(${program} PRIVATE tailview_core)
+endforeach()
 
 # The tests load the real Main.qml, so they carry the resources too.
 enable_testing()
 add_executable(tailview_tests tests/tailview_tests.cpp src/resources.qrc)
 target_link_libraries(tailview_tests PRIVATE tailview_core Qt6::Test)
+add_dependencies(tailview_tests tailview-screen)
 add_test(NAME tailview_tests COMMAND tailview_tests)
 set_tests_properties(tailview_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
@@ -164,6 +173,7 @@ endforeach()
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
 install(TARGETS tailview RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS tailview-host tailview-screen RUNTIME DESTINATION libexec/tailview)
 install(FILES share/tailview.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/tailview.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)

@@ -82,3 +82,5 @@ QHash<int, QByteArray> HostModel::roleNames() const {
         {MadeScreenRole, "madeScreen"},   {AndroidRole, "android"},
     };
 }
+
+#include "moc_hostmodel.cpp"

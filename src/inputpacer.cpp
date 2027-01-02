@@ -190,3 +190,5 @@ PacedInput::Numbers PacedInput::takeNumbers() {
     m_haveWindow = false;
     return numbers;
 }
+
+#include "moc_inputpacer.cpp"

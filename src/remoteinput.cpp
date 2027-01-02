@@ -524,3 +524,5 @@ void RemoteInput::focusOutEvent(QFocusEvent *event) {
     releaseAll();
     QQuickItem::focusOutEvent(event);
 }
+
+#include "moc_remoteinput.cpp"

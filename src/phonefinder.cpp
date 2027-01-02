@@ -271,3 +271,5 @@ void PhoneFinder::fail(Trouble trouble) {
     emit note(QStringLiteral("No way in: %1").arg(QLatin1String(QMetaEnum::fromType<Trouble>().valueToKey(int(trouble)))));
     emit failed(trouble);
 }
+
+#include "moc_phonefinder.cpp"

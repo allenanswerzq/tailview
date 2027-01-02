@@ -8,96 +8,34 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "log.h"
-#include "screencapture.h"
-#include "vulkandevice.h"
+#include "programs.h"
+#include "screenwire.h"
 
 extern char **environ;
 
+using namespace screenwire;
+
 namespace {
 
-// Where the process finds its end of the socket: after the three every
-// program has.
-constexpr int kSocket = 3;
 // It ends in milliseconds, once the picture being encoded is done.
 constexpr int kEndLimitMs = 1000;
 // A driver that crashes this many times in a row, each soon after the last,
 // won't get better by trying again.
 constexpr int kMaxCrashes = 3;
 constexpr auto kSoon = std::chrono::seconds(10);
-
-// What the two say to each other: one of these, then as many bytes. The host
-// starts with Request, and closing the socket ends the process.
-enum class Kind : uint32_t { Request, WantKeyframe, Frame, Keyframe, Note, Failed };
-struct Head {
-    Kind kind;
-    uint32_t size;
-};
-
-bool send(int socket, Kind kind, const void *data = nullptr, size_t size = 0) {
-    Head head = {kind, uint32_t(size)};
-    iovec parts[2] = {{&head, sizeof head}, {const_cast<void *>(data), size}};
-    msghdr message = {};
-    message.msg_iov = parts;
-    message.msg_iovlen = 2;
-    while (message.msg_iovlen > 0) {
-        ssize_t sent = sendmsg(socket, &message, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR)
-            continue;
-        if (sent < 0)
-            return false;
-        while (message.msg_iovlen > 0 && size_t(sent) >= message.msg_iov->iov_len) {
-            sent -= ssize_t(message.msg_iov->iov_len);
-            ++message.msg_iov;
-            --message.msg_iovlen;
-        }
-        if (message.msg_iovlen > 0) {
-            message.msg_iov->iov_base = static_cast<char *>(message.msg_iov->iov_base) + sent;
-            message.msg_iov->iov_len -= size_t(sent);
-        }
-    }
-    return true;
-}
-
-bool read(int socket, void *to, size_t size) {
-    auto *next = static_cast<char *>(to);
-    while (size > 0) {
-        const ssize_t got = recv(socket, next, size, MSG_WAITALL);
-        if (got < 0 && errno == EINTR)
-            continue;
-        if (got <= 0)
-            return false;
-        next += got;
-        size -= size_t(got);
-    }
-    return true;
-}
-
-// The next message; false once the other end is gone.
-bool read(int socket, Kind *kind, std::vector<uint8_t> *data) {
-    Head head;
-    if (!read(socket, &head, sizeof head))
-        return false;
-    *kind = head.kind;
-    data->resize(head.size);
-    return read(socket, data->data(), head.size);
-}
 
 QByteArray toJson(const StreamRequest &request, const QList<EncodingGpu> &gpus) {
     QJsonArray each;
@@ -155,10 +93,10 @@ struct ScreenProcess::Private {
         posix_spawn_file_actions_init(&files);
         posix_spawn_file_actions_adddup2(&files, ends[1], kSocket);
         posix_spawn_file_actions_addclosefrom_np(&files, kSocket + 1);
-        char name[] = "tailview";
+        char name[] = "tailview-screen";
         char command[] = "screen";
         char *arguments[] = {name, command, nullptr};
-        const int error = posix_spawn(&process, "/proc/self/exe", &files, nullptr, arguments, environ);
+        const int error = posix_spawn(&process, programs::screen().toUtf8().constData(), &files, nullptr, arguments, environ);
         posix_spawn_file_actions_destroy(&files);
         ::close(ends[1]);
         if (error != 0) {
@@ -294,65 +232,4 @@ void ScreenProcess::stop() {
     if (d->socket >= 0)
         ::close(d->socket);
     d->socket = -1;
-}
-
-int runScreen() {
-    // systemd stops a whole service at once. The host says goodbye to its
-    // viewers first, then closes the socket.
-    std::signal(SIGTERM, SIG_IGN);
-    std::signal(SIGINT, SIG_IGN);
-    // Else a list of processes calls it "exe", after the link it started from.
-    pthread_setname_np(pthread_self(), "tailview");
-    Kind kind;
-    std::vector<uint8_t> data;
-    if (!read(kSocket, &kind, &data) || kind != Kind::Request) {
-        std::fprintf(stderr, "tailview host runs this itself, for each viewer.\n");
-        return 1;
-    }
-    fcntl(kSocket, F_SETFD, FD_CLOEXEC);
-
-    const QJsonObject json =
-        QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(data.data()), qsizetype(data.size()))).object();
-    StreamRequest request;
-    request.display = json["display"].toString();
-    request.codec = json["h265"].toBool() ? VideoCodec::H265 : VideoCodec::H264;
-    request.fps = json["fps"].toInt();
-    request.maxSize = QSize(json["maxWidth"].toInt(-1), json["maxHeight"].toInt(-1));
-    QList<EncodingGpu> gpus;
-    for (const QJsonValue &gpu : json["gpus"].toArray())
-        gpus << EncodingGpu::fromJson(gpu.toObject());
-    QStringList drivers;
-    for (const EncodingGpu &gpu : std::as_const(gpus))
-        if (gpu.way == EncodingGpu::Way::Vulkan)
-            drivers << gpu.driver;
-    // Unless one of them needs them all.
-    if (!drivers.isEmpty() && !drivers.contains(QString()))
-        vulkandevice::loadOnly(drivers);
-
-    std::mutex sending;
-    const auto say = [&sending](Kind kind, const void *what, size_t size) {
-        std::lock_guard lock(sending);
-        send(kSocket, kind, what, size);
-    };
-    const auto sayText = [&say](Kind kind, const QString &text) {
-        const QByteArray bytes = text.toUtf8();
-        say(kind, bytes.constData(), size_t(bytes.size()));
-    };
-    Log::pass([&sayText](const QString &text) { sayText(Kind::Note, text); });
-
-    ScreenSource source(request, gpus);
-    VideoSource::Sink sink;
-    sink.frame = [&say](const uint8_t *frame, size_t size, bool keyframe) {
-        say(keyframe ? Kind::Keyframe : Kind::Frame, frame, size);
-    };
-    sink.failed = [&sayText](const QString &why) { sayText(Kind::Failed, why); };
-    QString error;
-    if (!source.start(std::move(sink), &error))
-        sayText(Kind::Failed, error);
-    while (read(kSocket, &kind, &data))
-        if (kind == Kind::WantKeyframe)
-            source.requestKeyframe();
-    source.stop();
-    // Past the drivers' own tidying up: the system takes back everything.
-    _exit(0);
 }
