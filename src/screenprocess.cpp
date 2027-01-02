@@ -26,6 +26,7 @@
 
 #include "log.h"
 #include "screencapture.h"
+#include "vulkandevice.h"
 
 extern char **environ;
 
@@ -320,6 +321,13 @@ int runScreen() {
     QList<EncodingGpu> gpus;
     for (const QJsonValue &gpu : json["gpus"].toArray())
         gpus << EncodingGpu::fromJson(gpu.toObject());
+    QStringList drivers;
+    for (const EncodingGpu &gpu : std::as_const(gpus))
+        if (gpu.way == EncodingGpu::Way::Vulkan)
+            drivers << gpu.driver;
+    // Unless one of them needs them all.
+    if (!drivers.isEmpty() && !drivers.contains(QString()))
+        vulkandevice::loadOnly(drivers);
 
     std::mutex sending;
     const auto say = [&sending](Kind kind, const void *what, size_t size) {

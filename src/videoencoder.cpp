@@ -11,6 +11,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "heap.h"
 #include "vaapiconverter.h"
 #include "vulkanconverter.h"
 
@@ -176,7 +177,10 @@ bool VideoEncoder::openCodec(Kind kind, const Settings &settings, QString *error
         const int logLevel = av_log_get_level();
         if (low)
             av_log_set_level(AV_LOG_FATAL);
+        const heap::Blocks before = kind == Kind::Vaapi ? heap::blocks() : heap::Blocks();
         result = avcodec_open2(m_codec, codec, &options);
+        if (kind == Kind::Vaapi)
+            heap::giveBackZeros(before);
         if (low)
             av_log_set_level(logLevel);
         av_dict_free(&options);

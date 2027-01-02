@@ -218,7 +218,8 @@ def main():
             # Without the devices it would type with.
             host = there.start("unshare", "-r", "-m", "sh", "-c", 'mount --bind /dev/null /dev/uinput; exec "$@"', "sh",
                                args.host, "host", "--port", str(PORT), "--address", "127.0.0.1", "--allow-local",
-                               "--name", "soundhost", log="host")
+                               # First in the viewer's list, before this tailnet's own.
+                               "--name", "0-soundhost", log="host")
             hosts = folder / "here" / "config" / "tailview"
             hosts.mkdir(parents=True)
             (hosts / "hosts.conf").write_text(f"[hosts]\n1\\url=http://127.0.0.1:{PORT}\nsize=1\n")

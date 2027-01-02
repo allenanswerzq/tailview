@@ -22,6 +22,7 @@ extern "C" {
 #include "gpubuffer.h"
 #include "gpus.h"
 #include "videoencoder.h"
+#include "vulkandevice.h"
 
 namespace {
 
@@ -70,12 +71,25 @@ EncodingGpu tryOut(const QString &node) {
     const int fd = ::open(gpu.buffers.toUtf8().constData(), O_RDWR | O_CLOEXEC);
     gbm_device *memory = fd >= 0 ? gbm_create_device(fd) : nullptr;
     // VA-API first: it is the longer tried of the two.
-    for (const EncodingGpu::Way way : {EncodingGpu::Way::Vaapi, EncodingGpu::Way::Vulkan}) {
-        if (!memory || !gpu.codecs.isEmpty())
-            break;
-        gpu.way = way;
-        gpu.layouts.clear();
+    if (memory)
         tryOut(gpu, memory);
+    if (memory && gpu.codecs.isEmpty()) {
+        gpu.way = EncodingGpu::Way::Vulkan;
+        // A GPU can have several drivers, and not all of them encode.
+        QStringList drivers = vulkandevice::drivers(node);
+        if (drivers.isEmpty())
+            drivers << QString();
+        for (const QString &driver : std::as_const(drivers)) {
+            gpu.driver = driver;
+            gpu.layouts.clear();
+            if (!driver.isEmpty())
+                vulkandevice::loadOnly({driver});
+            tryOut(gpu, memory);
+            if (!driver.isEmpty())
+                vulkandevice::loadOnly({});
+            if (!gpu.codecs.isEmpty())
+                break;
+        }
     }
     if (memory)
         gbm_device_destroy(memory);
@@ -145,6 +159,7 @@ QJsonObject EncodingGpu::toJson() const {
     return {{"node", renderNode},
             {"name", name},
             {"through", way == Way::Vulkan ? "vulkan" : "va-api"},
+            {"driver", driver},
             {"buffers", buffers},
             {"codecs", takes},
             {"layouts", laid}};
@@ -155,6 +170,7 @@ EncodingGpu EncodingGpu::fromJson(const QJsonObject &object) {
     gpu.renderNode = object["node"].toString();
     gpu.name = object["name"].toString();
     gpu.way = object["through"].toString() == QLatin1String("vulkan") ? Way::Vulkan : Way::Vaapi;
+    gpu.driver = object["driver"].toString();
     gpu.buffers = object["buffers"].toString();
     const QJsonObject codecs = object["codecs"].toObject();
     for (const QString &codec : {QStringLiteral("H265"), QStringLiteral("H264")}) {

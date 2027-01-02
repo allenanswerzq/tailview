@@ -27,16 +27,22 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <thread>
+#include <vector>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "adb.h"
 #include "backend.h"
 #include "connection.h"
 #include "coveredwindows.h"
+#include "heap.h"
 #include "hostserver.h"
 #include "hostsession.h"
 #include "hyprland.h"
@@ -3853,6 +3859,38 @@ echo '{"Peer": {"a": {"DNSName": "phone.tail.ts.net.", "OS": "android", "Online"
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    // What a driver writes into its tables has to outlive it.
+    void zerosGoBackToTheSystemAndNothingElseDoes() {
+        constexpr size_t kSize = 24 << 20;
+        const auto make = [] {
+            auto *made = static_cast<char *>(
+                mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            std::memset(made, 0, kSize);
+            return made;
+        };
+        const auto resident = [](char *block) {
+            std::vector<unsigned char> pages(kSize / size_t(sysconf(_SC_PAGESIZE)));
+            mincore(block, kSize, pages.data());
+            return size_t(std::count_if(pages.begin(), pages.end(), [](unsigned char page) { return page & 1; }));
+        };
+        char *old = make();
+        const size_t all = resident(old);
+        const heap::Blocks before = heap::blocks();
+        // The system may join the two into one block.
+        char *table = make();
+        const std::vector<size_t> written = {1, 5000000, 5000001, 20000000, kSize - 1};
+        for (const size_t at : written)
+            table[at] = 7;
+        heap::giveBackZeros(before);
+        QVERIFY2(resident(table) < all / 10, qPrintable(QString::number(resident(table))));
+        QCOMPARE(resident(old), all);
+        for (size_t at = 0; at < kSize; ++at)
+            if (table[at] != (std::find(written.begin(), written.end(), at) == written.end() ? 0 : 7))
+                QFAIL(qPrintable(QStringLiteral("byte %1 changed").arg(at)));
+        munmap(old, kSize);
+        munmap(table, kSize);
     }
 };
 

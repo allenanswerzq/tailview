@@ -2,7 +2,7 @@
 
 ![Tailview listing the displays of three computers on a tailnet](docs/screenshot.png)
 
-Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse, over Tailscale. One 5 MB native app does both sides: `tailview` is the viewer, and `tailview host` shares the computer it runs on. Only devices signed in to the same Tailscale account get in, so there are no passwords, tokens, or ports to open. It shows and works the Android phones and tablets on your tailnet too, with no app to install on them.
+Tailview shows another computer's screen in a window of its own and lets you work it with your keyboard and mouse, over Tailscale. One 12 MB native app does both sides: `tailview` is the viewer, and `tailview host` shares the computer it runs on. Only devices signed in to the same Tailscale account get in, so there are no passwords, tokens, or ports to open. It shows and works the Android phones and tablets on your tailnet too, with no app to install on them.
 
 ## Share a computer
 
@@ -149,7 +149,7 @@ On the host, the screen goes from the compositor to the network without the CPU 
 - The compositor copies each changed frame into a GPU buffer (wlr-screencopy into a dmabuf), with the pointer drawn in.
 - The GPU scales it to fit the viewer's screen, converts it to YUV, and encodes it as H.265 or H.264: through VA-API, or through Vulkan where VA-API doesn't encode, as on NVIDIA's cards. A card reads the copy straight from the memory of the GPU that draws the desktop, so the CPU never touches a pixel. With VA-API, Tailview tries the GPU's fixed-function encoder first, which keeps up with a 60 Hz screen where the shader-assisted one does a third of that, and falls back on GPUs without one.
 - When encoding takes longer than a frame, the next copy starts while the current frame encodes.
-- Each viewer's copying and encoding runs in a process of its own (`tailview screen`), since a graphics driver keeps the memory it took until its process ends: NVIDIA's keeps over a hundred megabytes. When a driver crashes, the host starts that process again on the next GPU, and the viewer stays connected.
+- Each viewer's copying and encoding runs in a process of its own (`tailview screen`), since a graphics driver keeps the memory it took until its process ends. It takes some 50 MB while it runs. When a driver crashes, the host starts that process again on the next GPU, and the viewer stays connected.
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel) packs the frames into RTP, resends packets the viewer reports lost, and makes a fresh keyframe when the viewer asks for one.
 - Keys arrive as physical key codes. The host types them on a kernel keyboard of its own for each viewer, which its key remapper and its layout treat as one more keyboard. Without access to `/dev/uinput`, it types them on a virtual keyboard that carries the desktop's own keymap, so the layout still decides what they type. Pointer moves, clicks, and wheel turns go through a virtual pointer.
 - A desktop has one keyboard focus for all its screens. So that each of several windows types on the screen it shows, the host gives that screen the focus when its window gets the keyboard, and before the first key from it after another one typed. When a screen goes, its viewer gone, the desktop puts another in use, and the host gives the focus back to the screen that had it.
@@ -168,9 +168,11 @@ The viewer plays each packet of sound as late as the latest ones of the last ten
 
 The viewer hands each decoded frame to the compositor where it lies in the GPU's memory, on a surface of its own over the window (a subsurface with a linux-dmabuf buffer, a viewport for its size, and color-representation for its colors). The window then draws only the list and the notices, on the CPU, and never loads OpenGL, which would keep some 100 MB of buffers and shaders. The notices over the picture are small windows over that surface. A compositor that doesn't take the frames, or a GPU that doesn't decode both H.264 and H.265, gets a window drawn with OpenGL, which draws the frames from the same place. Setting `QSG_RHI_BACKEND=opengl` asks for that too.
 
-Both sides give memory back. Under the picture the viewer's window is black, and the memory Qt keeps for that is emptied once the compositor has copied it; it reads as the same black. When a session ends, the viewer closes its decoder, and a moment later either side returns to the system what glibc would keep for the next session. Threads share two heaps, where glibc would give each its own.
+Both sides give memory back. Under the picture the viewer's window is black, and the memory Qt keeps for that is emptied once the compositor has copied it; it reads as the same black. When a session ends, the viewer closes its decoder, and a moment later either side returns to the system what glibc would keep for the next session. Threads share two heaps, where glibc would give each its own, and large blocks stay off them, so a decoder that is replaced leaves no holes.
 
-Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. libdatachannel is fetched at a pinned version and built into the binary, because Arch packages a version older than the media API Tailview uses.
+The encoding process takes only what it uses of a GPU. It loads the Vulkan driver of the GPU that encodes and no other maker's, and opens one queue to convert and one to encode, with the few extensions that takes, where FFmpeg opens all of them, which costs 75 MB with NVIDIA's driver. Intel's driver clears 75 MB of tables for an encoder and uses the first entry, so the pages that still hold zeros go back to the system. NVIDIA's keeps some hundred bytes of every picture for as long as the GPU is open, which a day of watching makes hundreds of megabytes: once the process has grown by 16 MB, a second encoder opens the GPU anew while the first goes on, and takes over with a keyframe.
+
+Both sides link libav themselves because a remote screen needs one picture out for each frame in, with nothing queued between them; the `ffmpeg` command buffers frames, and every buffered frame is latency. FFmpeg and libdatachannel are fetched at pinned versions and built into the binary. Arch's FFmpeg brings some sixty libraries for codecs Tailview never uses, and each Tailview process would load them all; the one built in has two decoders and six encoders. [A small patch](patches/ffmpeg-memory.patch) keeps it from making tables for decoding on the CPU when the GPU does, and from setting aside three bytes a pixel for an encoded picture. Arch's libdatachannel is older than the media API Tailview uses.
 
 On an Android device runs the server of [scrcpy](https://github.com/Genymobile/scrcpy), which Tailview carries at a pinned version. It copies the 730 KB file there through adb each time and starts it with the rights of adb's shell; the server deletes the file and ends with the connection. It sends the screen as H.264 from the device's own encoder, and Tailview decodes and shows it the way it does a computer's. Touches and keys go back on a second connection, and a third one is asked every second for a line, which tells how the link is doing, and every other second whether the screen is on. Tailview speaks to the local adb server itself, and has it let go of the device afterwards if it wasn't connected to it before.
 
@@ -194,7 +196,7 @@ tailview probe http://studio:7450 --sound /tmp/heard.wav
 
 ## Build
 
-On Arch, with `qt6-base qt6-declarative qt6-wayland qt6-svg ffmpeg libva libdrm mesa libxkbcommon wayland wayland-protocols libpipewire opus openssl cmake git` installed:
+On Arch, with `qt6-base qt6-declarative qt6-wayland qt6-svg x264 x265 libva libdrm mesa libxkbcommon wayland wayland-protocols libpipewire opus openssl glslang nasm base-devel cmake git` installed:
 
 ```sh
 bin/build
@@ -216,4 +218,4 @@ The last line puts Tailview in the app launcher for your user.
 
 ## License
 
-MIT. The scrcpy server it carries for Android devices is under the Apache License 2.0, in [licenses/scrcpy](licenses/scrcpy).
+MIT. The scrcpy server it carries for Android devices is under the Apache License 2.0, in [licenses/scrcpy](licenses/scrcpy). FFmpeg, built in with x264 and x265, is under the GNU General Public License, version 2 or later, in [licenses/ffmpeg](licenses/ffmpeg), which a binary of Tailview as a whole comes under too.

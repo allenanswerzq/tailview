@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tailview VERSION 0.1.17 LANGUAGES C CXX)
+project(tailview VERSION 0.1.18 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,11 +13,6 @@ endif()
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Network Qml Quick QuickControls2 DBus Test)
 find_package(PkgConfig REQUIRED)
-# The decoder and encoder link libav themselves: a remote screen needs one
-# picture out per frame in, with no queue in between, which the ffmpeg tool
-# can't give.
-pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
-
 # The viewer shows a picture from where the GPU decoded it. Where the desktop
 # doesn't, OpenGL does: EGL makes the dmabufs textures.
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl libdrm)
@@ -75,10 +70,11 @@ FetchContent_MakeAvailable(libdatachannel)
 
 # A GPU that VA-API can't encode on does it through Vulkan, with a shader that
 # turns the screen into video's colors. Only the headers are needed: the
-# library is opened when there is one.
+# library is opened when there is one. Later headers lack a name that FFmpeg 9.1
+# asks for.
 FetchContent_Declare(vulkan_headers
   GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
-  GIT_TAG v1.4.372
+  GIT_TAG v1.4.366
   GIT_SHALLOW TRUE
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(vulkan_headers)
@@ -87,6 +83,44 @@ set(shader ${CMAKE_BINARY_DIR}/nv12-shader.h)
 add_custom_command(OUTPUT ${shader}
   COMMAND ${GLSLANG} -V --quiet --target-env vulkan1.3 --vn nv12_shader -o ${shader} ${CMAKE_SOURCE_DIR}/src/nv12.comp
   DEPENDS src/nv12.comp)
+
+# The decoder and encoder link libav themselves: a remote screen needs one
+# picture out per frame in, with no queue in between, which the ffmpeg tool
+# can't give. A distribution's FFmpeg loads some sixty libraries for codecs
+# nobody sends here, into every Tailview process, so a pinned copy with the few
+# that are used is built into the binary. The patch has it take less memory for
+# a picture (patches/ffmpeg-memory.patch).
+pkg_check_modules(CODECS REQUIRED IMPORTED_TARGET libva libva-drm libdrm x264 x265)
+find_package(Threads REQUIRED)
+find_program(NASM nasm REQUIRED)
+find_program(MAKE NAMES gmake make REQUIRED)
+find_program(PATCH patch REQUIRED)
+include(ExternalProject)
+include(ProcessorCount)
+ProcessorCount(processors)
+set(ffmpeg ${CMAKE_BINARY_DIR}/ffmpeg)
+set(ffmpeg_libraries ${ffmpeg}/lib/libavcodec.a ${ffmpeg}/lib/libswscale.a ${ffmpeg}/lib/libavutil.a)
+ExternalProject_Add(ffmpeg_build
+  URL https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  URL_HASH SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  PATCH_COMMAND ${PATCH} -p1 -i ${CMAKE_SOURCE_DIR}/patches/ffmpeg-memory.patch
+  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=${ffmpeg} --cc=${CMAKE_C_COMPILER} --x86asmexe=${NASM}
+    --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-debug
+    --disable-avformat --disable-avfilter --disable-avdevice --disable-swresample --disable-network
+    --enable-pic --enable-gpl --enable-libdrm --enable-vaapi --enable-vulkan --enable-libx264 --enable-libx265
+    --enable-decoder=h264,hevc --enable-hwaccel=h264_vaapi,hevc_vaapi
+    --enable-encoder=h264_vaapi,hevc_vaapi,h264_vulkan,hevc_vulkan,libx264,libx265
+    "--extra-cflags=-I${vulkan_headers_SOURCE_DIR}/include"
+  BUILD_COMMAND ${MAKE} -j${processors}
+  INSTALL_COMMAND ${MAKE} install
+  BUILD_BYPRODUCTS ${ffmpeg_libraries}
+  LOG_CONFIGURE TRUE LOG_BUILD TRUE LOG_INSTALL TRUE LOG_OUTPUT_ON_FAILURE TRUE)
+file(MAKE_DIRECTORY ${ffmpeg}/include)
+add_library(ffmpeg INTERFACE)
+add_dependencies(ffmpeg ffmpeg_build)
+target_include_directories(ffmpeg SYSTEM INTERFACE ${ffmpeg}/include)
+target_link_libraries(ffmpeg INTERFACE ${ffmpeg_libraries} PkgConfig::CODECS Threads::Threads ${CMAKE_DL_LIBS} m)
 
 # What runs on an Android device: scrcpy's own server, as its release has it.
 # It is copied there for as long as it is watched, so it goes in the binary.
@@ -106,7 +140,7 @@ add_library(tailview_core STATIC ${tailview_sources} ${protocol_sources} ${shade
 target_include_directories(tailview_core PUBLIC src ${CMAKE_BINARY_DIR})
 target_link_libraries(tailview_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
-  PkgConfig::LIBAV PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS PkgConfig::SOUND LibDataChannel::LibDataChannelStatic
+  ffmpeg PkgConfig::EGL PkgConfig::WAYLAND PkgConfig::HOSTLIBS PkgConfig::SOUND LibDataChannel::LibDataChannelStatic
   Vulkan::Headers ${CMAKE_DL_LIBS})
 target_compile_options(tailview_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 target_compile_definitions(tailview_core PUBLIC
@@ -133,4 +167,4 @@ install(TARGETS tailview RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/tailview.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/tailview.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)
-install(FILES licenses/scrcpy DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)
+install(FILES licenses/scrcpy licenses/ffmpeg DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tailview)

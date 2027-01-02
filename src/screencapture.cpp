@@ -19,6 +19,7 @@
 #include <drm_fourcc.h>
 
 #include "gpubuffer.h"
+#include "heap.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "log.h"
 #include "videoencoder.h"
@@ -33,6 +34,12 @@ int64_t nowUs() {
 
 // Enough that the compositor never copies into one the encoder still reads.
 constexpr int kSlots = 3;
+// How much more memory the process may take on while it encodes before another
+// encoder takes over, and after how many pictures to look: first once the
+// encoder has all it starts with, then every minute or so.
+constexpr size_t kGrowth = 16 * 1024 * 1024;
+constexpr int kSettled = 300;
+constexpr int kLook = 2000;
 // A copy that keeps failing means the screen is gone, or can't be copied.
 constexpr int kMaxFailures = 50;
 
@@ -82,9 +89,17 @@ struct ScreenSource::Private {
     bool frameFlipped = false;
     int frameSlot = -1;
 
-    VideoEncoder encoder;
+    std::unique_ptr<VideoEncoder> encoder = std::make_unique<VideoEncoder>();
     uint32_t encoderFormat = 0;
     bool encoderFlipped = false;
+    // The one to take over from it, which a thread opens, and the one before,
+    // which it closes.
+    std::unique_ptr<VideoEncoder> spare;
+    std::thread preparing;
+    std::atomic<bool> prepared{false};
+    // Pictures since the encoder started, and what memory it had settled on.
+    int64_t pictures = 0;
+    size_t settled = 0;
     std::vector<uint8_t> encoded;
 
     std::thread thread;
@@ -258,8 +273,73 @@ struct ScreenSource::Private {
         drmFd = -1;
     }
 
+    VideoEncoder::Settings settings() const {
+        VideoEncoder::Settings wanted;
+        wanted.codec = request.codec;
+        wanted.fps = request.fps;
+        wanted.maxSize = request.maxSize;
+        return wanted;
+    }
+
+    // A graphics driver can keep a little of every picture for as long as the
+    // GPU is open: NVIDIA's keeps some hundred bytes, which a day of watching
+    // makes hundreds of megabytes. So once that adds up, another encoder opens
+    // the GPU anew while this one goes on, and takes over when it is ready. The
+    // viewer sees a keyframe.
+    void watchMemory() {
+        ++pictures;
+        if (preparing.joinable() || (pictures != kSettled && pictures % kLook != 0))
+            return;
+        const size_t now = heap::used();
+        if (pictures <= kSettled || settled == 0) {
+            settled = now;
+            return;
+        }
+        if (now < settled + kGrowth)
+            return;
+        Log::line(QStringLiteral("Encoding took %1 MB more after %2 pictures: starting the encoder anew")
+                      .arg((now - settled) / (1024 * 1024))
+                      .arg(pictures));
+        prepared = false;
+        spare = std::make_unique<VideoEncoder>();
+        preparing = std::thread([this, next = spare.get(), wanted = settings(), gpu = gpus.first(),
+                                 format = encoderFormat, size = encoder->sourceSize(), flipped = encoderFlipped] {
+            next->openHardware(wanted, gpu, format, size, flipped, nullptr);
+            prepared = true;
+        });
+    }
+
+    // Has the one that is ready take over.
+    void takeOver() {
+        if (!preparing.joinable() || !prepared)
+            return;
+        preparing.join();
+        pictures = 0;
+        settled = 0;
+        if (!spare)
+            return;
+        if (spare->isOpen()) {
+            std::swap(encoder, spare);
+            keyframe = true;
+        }
+        // Closing a GPU takes a few pictures' time as well.
+        prepared = false;
+        preparing = std::thread([this, done = std::move(spare)]() mutable {
+            done.reset();
+            heap::giveBack();
+            prepared = true;
+        });
+    }
+
+    void dropSpare() {
+        if (preparing.joinable())
+            preparing.join();
+        spare.reset();
+    }
+
     // The GPU in use won't encode: goes on with the next one there is.
     void nextGpu(const QString &why) {
+        dropSpare();
         const QString left = gpus.takeFirst().describe();
         dropFrame();
         if (gpus.isEmpty() || !openMemory()) {
@@ -324,14 +404,11 @@ struct ScreenSource::Private {
             capture();
             wl_display_flush(display);
         }
-        if (!encoder.isOpen() || encoder.sourceSize() != size || encoderFormat != picture.format
+        takeOver();
+        if (!encoder->isOpen() || encoder->sourceSize() != size || encoderFormat != picture.format
             || encoderFlipped != flipped) {
-            VideoEncoder::Settings settings;
-            settings.codec = request.codec;
-            settings.fps = request.fps;
-            settings.maxSize = request.maxSize;
             QString error;
-            if (!encoder.openHardware(settings, gpus.first(), picture.format, size, flipped, &error)) {
+            if (!encoder->openHardware(settings(), gpus.first(), picture.format, size, flipped, &error)) {
                 nextGpu(error);
                 return;
             }
@@ -342,12 +419,13 @@ struct ScreenSource::Private {
         const bool key = keyframe.exchange(false);
         bool wasKey = false;
         encoded.clear();
-        if (!encoder.encode(picture, key, now, encoded, &wasKey)) {
-            const QString why = encoder.lastError();
-            encoder.close();
+        if (!encoder->encode(picture, key, now, encoded, &wasKey)) {
+            const QString why = encoder->lastError();
+            encoder->close();
             nextGpu(why);
             return;
         }
+        watchMemory();
         // How long encoding takes, smoothed.
         const int64_t took = nowUs() - now;
         encodeUs = encodeUs ? (encodeUs * 7 + took) / 8 : took;
@@ -402,7 +480,8 @@ struct ScreenSource::Private {
     }
 
     void release() {
-        encoder.close();
+        dropSpare();
+        encoder->close();
         dropFrame();
         closeMemory();
         if (screencopy)

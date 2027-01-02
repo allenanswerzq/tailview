@@ -2,8 +2,8 @@
 
 // A VideoSource that has a process of its own share the screen: tailview
 // screen, which copies and encodes it (ScreenSource) and hands back the frames.
-// A graphics driver keeps the memory it took until its process ends, some of
-// them over a hundred megabytes, and one that crashes takes its process along.
+// A graphics driver keeps the memory it took until its process ends, tens of
+// megabytes, and one that crashes takes its process along.
 // This way both go when the viewer does, and the host stays small and up.
 
 #include <memory>

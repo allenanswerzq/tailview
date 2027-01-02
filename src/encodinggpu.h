@@ -24,6 +24,9 @@ struct EncodingGpu {
     // the one the desktop draws on, where it says which.
     QString buffers;
     Way way = Way::Vaapi;
+    // The one driver for Vulkan to load for it, by the name of its file in
+    // vulkan/icd.d; empty to have Vulkan load every driver there is.
+    QString driver;
     // "H265" and "H264", for each one it encodes, and the largest picture it
     // takes in each, where the driver says.
     QStringList codecs;

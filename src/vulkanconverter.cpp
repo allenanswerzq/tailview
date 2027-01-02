@@ -9,8 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Its functions come from the library FFmpeg opened, so a computer without
-// Vulkan still runs this.
+// Its functions come from the library vulkandevice opened, so a computer
+// without Vulkan still runs this.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -22,6 +22,7 @@ extern "C" {
 }
 
 #include "nv12-shader.h"
+#include "vulkandevice.h"
 
 namespace {
 
@@ -162,19 +163,9 @@ struct VulkanConverter::Private {
         *this = Private();
     }
 
-    // Shaders run on a queue of their own where the GPU has one, so a picture
-    // needn't wait behind what a game draws.
+    // The one that runs shaders, which the device lists first.
     bool pickQueue() {
-        const AVVulkanDeviceQueueFamily *best = nullptr;
-        for (int i = 0; i < vulkan->nb_qf; ++i) {
-            const AVVulkanDeviceQueueFamily &one = vulkan->qf[i];
-            if (one.num > 0 && (one.flags & VK_QUEUE_COMPUTE_BIT)
-                && (!best || ((best->flags & VK_QUEUE_GRAPHICS_BIT) && !(one.flags & VK_QUEUE_GRAPHICS_BIT))))
-                best = &one;
-        }
-        if (!best)
-            return false;
-        family = uint32_t(best->idx);
+        family = uint32_t(vulkan->qf[0].idx);
         VkDeviceQueueInfo2 info = {};
         info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
         info.flags = vulkan->queue_flags;
@@ -572,17 +563,12 @@ bool VulkanConverter::open(const QString &renderNode, uint32_t format, QSize sou
     if (vulkanFormat(format) == VK_FORMAT_UNDEFINED)
         return failFormat(format);
 
-    int result = 0;
     if (!d->gpu || d->node != renderNode) {
         d->forget();
-        AVBufferRef *drm = nullptr;
-        result = av_hwdevice_ctx_create(&drm, AV_HWDEVICE_TYPE_DRM, renderNode.toUtf8().constData(), nullptr, 0);
-        if (result < 0)
-            return fail(QStringLiteral("Can't open %1: %2").arg(renderNode, reason(result)));
-        result = av_hwdevice_ctx_create_derived(&d->gpu, AV_HWDEVICE_TYPE_VULKAN, drm, 0);
-        av_buffer_unref(&drm);
-        if (result < 0)
-            return fail(QStringLiteral("Vulkan doesn't work on %1: %2").arg(renderNode, reason(result)));
+        QString why;
+        d->gpu = vulkandevice::open(renderNode, &why);
+        if (!d->gpu)
+            return fail(why);
         d->vulkan = static_cast<AVVulkanDeviceContext *>(reinterpret_cast<AVHWDeviceContext *>(d->gpu->data)->hwctx);
         d->device = d->vulkan->act_dev;
         if (!d->load() || !d->pickQueue()) {
@@ -601,7 +587,7 @@ bool VulkanConverter::open(const QString &renderNode, uint32_t format, QSize sou
     converted->height = output.height();
     // FFmpeg makes pictures that a shader writes and the encoder reads.
     // NVIDIA's driver doesn't list the two together, but takes them.
-    result = av_hwframe_ctx_init(d->converted);
+    const int result = av_hwframe_ctx_init(d->converted);
     if (result < 0)
         return fail(QStringLiteral("Vulkan can't make video pictures on this GPU: %1").arg(reason(result)));
 
